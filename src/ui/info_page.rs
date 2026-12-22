@@ -5,15 +5,17 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use gpui::prelude::*;
-use gpui::{Context, Div, ElementId, FontWeight, Hsla, Image, SharedString, Window, div, img, px, rgb};
+use gpui::{Context, Div, ElementId, FontWeight, Hsla, Image, SharedString, Window, div, img, px};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use super::RootView;
+use super::icons::Icon;
+use super::palette::{Kind, Palette};
+use super::widgets::*;
 use crate::net;
 
 const INFO_URL: &str = "https://raw.githubusercontent.com/NotHammer043/nanoMIDIPlayer/refs/heads/main/api/INFO.md";
 const OFFLINE: &str = include_str!("../../assets/INFO-offline.md");
-const ACCENT: u32 = 0x00ff00;
 
 #[derive(Clone, Debug, Default)]
 pub struct Span {
@@ -140,6 +142,8 @@ pub fn parse(md: &str) -> Vec<Block> {
             Event::InlineHtml(h) | Event::Html(h) => {
                 if let Some(src) = html_img_src(&h) {
                     spans.push(Span { image: Some(src), link: link.clone(), ..Default::default() });
+                } else if h.trim().to_lowercase().starts_with("<br") {
+                    spans.push(Span { text: "\n".into(), ..Default::default() });
                 } else {
                     let t = strip_html(&h);
                     if !t.trim().is_empty() {
@@ -196,9 +200,9 @@ impl RootView {
         });
     }
 
-    fn spans(&self, spans: &[Span], size: f32, color: Hsla, images: &HashMap<String, Option<Arc<Image>>>, id_base: &mut u64) -> Div {
+    fn spans(&self, p: &Palette, spans: &[Span], size: f32, color: Hsla, images: &HashMap<String, Option<Arc<Image>>>, id_base: &mut u64) -> Div {
         // Images inside table cells are small avatars/badges in INFO.md.
-        let max_img_h = if size < 14.0 { 16.0 } else { 120.0 };
+        let in_table = size < 13.0;
         let mut d = div().flex().flex_wrap().items_end();
         for span in spans {
             if let Some(url) = &span.image {
@@ -207,7 +211,11 @@ impl RootView {
                     let mut el = div()
                         .id(ElementId::NamedInteger("md-img".into(), *id_base))
                         .mr(px(4.))
-                        .child(img(image.clone()).max_w(px(360.)).max_h(px(max_img_h)));
+                        .child(if in_table {
+                            img(image.clone()).w(px(20.)).h(px(20.))
+                        } else {
+                            img(image.clone()).max_w(px(360.)).max_h(px(120.))
+                        });
                     if let Some(link) = span.link.clone() {
                         el = el.cursor_pointer().on_click(move |_, _, _| net::open_url(&link));
                     }
@@ -215,13 +223,15 @@ impl RootView {
                 }
                 continue;
             }
-            let span_color: Hsla = if span.link.is_some() { rgb(ACCENT).into() } else { color };
-            for (i, word) in span.text.split(' ').enumerate() {
+            let span_color: Hsla = if span.link.is_some() { p.accent_soft } else { color };
+            let mut words = span.text.split(' ').peekable();
+            while let Some(word) = words.next() {
                 if word == "\n" {
                     d = d.child(div().w_full());
                     continue;
                 }
-                let text = if i == 0 { word.to_string() } else { format!(" {word}") };
+                // The space stays with the word before it, so wrapped lines start at the edge.
+                let text = if words.peek().is_some() { format!("{word} ") } else { word.to_string() };
                 if text.is_empty() {
                     continue;
                 }
@@ -229,10 +239,11 @@ impl RootView {
                 let mut w = div()
                     .id(ElementId::NamedInteger("md-w".into(), *id_base))
                     .text_size(px(size))
+                    .line_height(px(size + 6.0))
                     .text_color(span_color)
                     .whitespace_nowrap()
                     .when(span.bold, |d| d.font_weight(FontWeight::BOLD))
-                    .when(span.code, |d| d.bg(rgb(0x2e2e2e)).rounded(px(3.)))
+                    .when(span.code, |d| d.bg(p.s2).rounded(px(R_SM)).px(px(4.)))
                     .child(SharedString::from(text));
                 if let Some(link) = span.link.clone() {
                     w = w.cursor_pointer().on_click(move |_, _, _| net::open_url(&link));
@@ -244,126 +255,82 @@ impl RootView {
     }
 
     /// Explains that this is a Rust fork and links to both repositories.
-    fn fork_banner(&self) -> Div {
-        let accent: Hsla = rgb(ACCENT).into();
-        let link = |id: &'static str, label: &'static str, url: &'static str, primary: bool| {
-            div()
-                .id(id)
-                .px(px(14.))
-                .py(px(7.))
-                .rounded_full()
-                .cursor_pointer()
-                .text_size(px(13.))
-                .font_weight(FontWeight::BOLD)
-                .when(primary, |d| d.bg(rgb(0x008000)).hover(|s| s.bg(rgb(0x006400))))
-                .when(!primary, |d| d.bg(rgb(0x2a2a2a)).hover(|s| s.bg(rgb(0x3a3a3a))))
-                .child(label)
-                .on_click(move |_, _, _| net::open_url(url))
+    fn fork_note(&self, p: &Palette, cx: &Context<Self>) -> Div {
+        let link = |id: &'static str, label: &'static str, url: &'static str| {
+            self.action(p, id, Kind::Neutral, Some(Icon::External), label, true, cx, move |_, _, _| net::open_url(url))
         };
-        div()
-            .rounded(px(16.))
-            .bg(rgb(0x161616))
-            .border_1()
-            .border_color(accent)
-            .p(px(14.))
-            .mb(px(10.))
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(
-                div()
-                    .text_size(px(18.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(accent)
-                    .child(SharedString::from(format!("nanoMIDIPlayer-rs {}", super::APP_VERSION))),
-            )
-            .child(div().text_size(px(13.)).child(
-                "This is an unofficial fork of nanoMIDIPlayer, rebuilt in Rust with GPUI. \
-                 Bugs in this version belong in the fork's issues, not the original project's.",
-            ))
-            .child(div().text_size(px(13.)).text_color(rgb(0xb0b0b0)).child(
-                "All credit for the original app, MIDI Hub and community goes to NotHammer043 and the nanoMIDI team (see below).",
+        self.card(p)
+            .p(px(20.))
+            .child(self.heading(p, "About this version"))
+            .child(paragraph(
+                &self.theme,
+                "This is an unofficial version of nanoMIDIPlayer, rebuilt in Rust. Report problems with it on its own page, not to the original project.\n\
+                 The original app, the MIDI Hub and the community are the work of NotHammer043 and the nanoMIDI team.",
+                13.0,
+                p.t2,
             ))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap(px(8.))
-                    .child(link("fork-original", "Original nanoMIDIPlayer", super::UPSTREAM_REPO, true))
-                    .child(link("fork-repo", "This Rust fork", super::FORK_REPO, false)),
+                    .child(link("fork-repo", "This version", super::FORK_REPO))
+                    .child(link("fork-issues", "Report a problem", "https://github.com/Mailo037/nanoMIDIPlayer-rs/issues"))
+                    .child(link("fork-original", "Original app", super::UPSTREAM_REPO)),
             )
     }
 
-    pub fn info_page(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let white: Hsla = gpui::white();
-        let accent: Hsla = rgb(ACCENT).into();
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .p(px(20.))
-            .font_family(self.theme.ui_font.clone())
-            .text_color(white);
-        body = body.child(self.fork_banner());
-        let guard = self.info.lock();
-        match guard.as_ref() {
-            None => body = body.child(div().child("Loading info...")),
+    fn info_block(&self, p: &Palette, block: &Block, images: &HashMap<String, Option<Arc<Image>>>, id: &mut u64) -> Option<Div> {
+        Some(match block {
+            Block::Heading(level, s) => {
+                let size = if *level <= 1 { 22.0 } else { 15.0 };
+                self.spans(p, s, size, p.t1, images, id).font_weight(FontWeight::BOLD).pt(px(12.))
+            }
+            Block::Paragraph(s) => self.spans(p, s, 13.0, p.t1, images, id),
+            Block::Item(s) => div()
+                .flex()
+                .gap(px(8.))
+                .child(div().text_size(px(13.)).line_height(px(19.)).text_color(p.t2).child("•"))
+                .child(self.spans(p, s, 13.0, p.t1, images, id).flex_1()),
+            Block::Code(code) => div()
+                .bg(p.s1)
+                .rounded(px(R))
+                .px(px(16.))
+                .py(px(12.))
+                .font_family(self.theme.font.clone())
+                .font_weight(FontWeight::NORMAL)
+                .text_size(px(12.))
+                .text_color(p.t1)
+                .child(SharedString::from(code.trim_end().to_string())),
+            // Space separates the parts, not lines.
+            Block::Rule => return None,
+            Block::Table(rows) => {
+                let mut table = div().flex().flex_col().rounded(px(R)).bg(p.s1).px(px(8.)).py(px(4.));
+                for (ri, row) in rows.iter().enumerate() {
+                    let width = gpui::relative(1.0 / row.len().max(1) as f32);
+                    let color = if ri == 0 { p.t2 } else { p.t1 };
+                    table = table.child(
+                        div()
+                            .flex()
+                            .children(row.iter().map(|cell| div().w(width).px(px(8.)).py(px(6.)).child(self.spans(p, cell, 12.0, color, images, id)))),
+                    );
+                }
+                table
+            }
+        })
+    }
+
+    pub fn info_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let p = self.palette("Settings");
+        let mut parts = vec![self.fork_note(&p, cx)];
+        match self.info.lock().as_ref() {
+            None => parts.push(self.hint(&p, "Loading the help")),
             Some(doc) => {
                 let mut id = 0u64;
-                for block in &doc.blocks {
-                    body = body.child(match block {
-                        Block::Heading(level, s) => {
-                            let size = match level { 1 => 26.0, 2 => 21.0, 3 => 18.0, _ => 16.0 };
-                            self.spans(s, size, accent, &doc.images, &mut id).font_weight(FontWeight::BOLD)
-                        }
-                        Block::Paragraph(s) => self.spans(s, 14.0, white, &doc.images, &mut id),
-                        Block::Item(s) => div()
-                            .flex()
-                            .gap(px(6.))
-                            .child(div().text_size(px(14.)).child("•"))
-                            .child(self.spans(s, 14.0, white, &doc.images, &mut id).flex_1()),
-                        Block::Code(code) => div()
-                            .bg(rgb(0x2e2e2e))
-                            .rounded(px(5.))
-                            .p(px(5.))
-                            .font_family(self.theme.font.clone())
-                            .text_size(px(13.))
-                            .child(SharedString::from(code.clone())),
-                        Block::Rule => div().h(px(1.)).w_full().bg(rgb(0x444444)),
-                        Block::Table(rows) => {
-                            let mut t = div().flex().flex_col().border_1().border_color(accent);
-                            for (ri, row) in rows.iter().enumerate() {
-                                let mut r = div()
-                                    .flex()
-                                    .when(ri == 0, |d| d.bg(rgb(0x2e2e2e)))
-                                    .when(ri > 0 && ri % 2 == 0, |d| d.bg(rgb(0x252525)));
-                                let n = row.len().max(1) as f32;
-                                for cell in row {
-                                    let color = if ri == 0 { accent } else { white };
-                                    r = r.child(
-                                        div()
-                                            .w(gpui::relative(1.0 / n))
-                                            .p(px(5.))
-                                            .border_1()
-                                            .border_color(accent)
-                                            .child(self.spans(cell, 12.0, color, &doc.images, &mut id).max_h(px(400.))),
-                                    );
-                                }
-                                t = t.child(r);
-                            }
-                            t
-                        }
-                    });
-                }
+                let blocks = doc.blocks.iter().filter_map(|b| self.info_block(&p, b, &doc.images, &mut id));
+                parts.push(div().px(px(4.)).flex().flex_col().gap(px(10.)).font_weight(FontWeight::MEDIUM).children(blocks.collect::<Vec<_>>()));
             }
         }
-        drop(guard);
-        div()
-            .id("info-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.info_scroll)
-            .bg(rgb(0x0c0c0c))
-            .child(body)
+        self.page("info-scroll", &p, &self.info_scroll, parts)
     }
 }

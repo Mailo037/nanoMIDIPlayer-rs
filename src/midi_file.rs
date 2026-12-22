@@ -106,8 +106,71 @@ pub fn parse(bytes: &[u8]) -> anyhow::Result<MidiSong> {
     Ok(MidiSong { events, length })
 }
 
-/// Formats seconds like Python's `str(timedelta(seconds=int(x)))`: `H:MM:SS`.
+/// One note for the picture of a song: when it sounds (0..1 of the song) and how high.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoteSpan {
+    pub start: f32,
+    pub end: f32,
+    pub note: u8,
+}
+
+/// General MIDI drums are on channel 10 (counted from 0 here).
+const DRUM_CHANNEL: u8 = 9;
+
+/// Every note of the song, either the melodic ones or the drums.
+pub fn note_spans(song: &MidiSong, drums: bool) -> Vec<NoteSpan> {
+    if song.length <= 0.0 {
+        return Vec::new();
+    }
+    let mut spans: Vec<NoteSpan> = Vec::new();
+    let mut open: std::collections::HashMap<(u8, u8), usize> = std::collections::HashMap::new();
+    let mut now = 0.0;
+    for ev in &song.events {
+        now += ev.delta;
+        let at = (now / song.length) as f32;
+        match ev.event {
+            MidiEvent::NoteOn { channel, note, velocity } if velocity > 0 && (channel == DRUM_CHANNEL) == drums => {
+                open.insert((channel, note), spans.len());
+                spans.push(NoteSpan { start: at, end: at, note });
+            }
+            MidiEvent::NoteOn { channel, note, .. } | MidiEvent::NoteOff { channel, note, .. } => {
+                if let Some(i) = open.remove(&(channel, note)) {
+                    spans[i].end = at;
+                }
+            }
+            _ => {}
+        }
+    }
+    spans
+}
+
+/// Formats seconds as `M:SS`, or `H:MM:SS` from one hour on.
 pub fn format_time(seconds: f64) -> String {
     let s = seconds.max(0.0) as u64;
-    format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_time() {
+        assert_eq!(format_time(58.9), "0:58");
+        assert_eq!(format_time(174.0), "2:54");
+        assert_eq!(format_time(3725.0), "1:02:05");
+    }
+
+    #[test]
+    fn splits_notes_and_drums() {
+        let on = |delta, channel, note, velocity| TimedEvent { delta, event: MidiEvent::NoteOn { channel, note, velocity } };
+        // A note on with velocity 0 ends the note.
+        let song = MidiSong { events: vec![on(0.0, 0, 60, 90), on(1.0, 9, 36, 90), on(1.0, 0, 60, 0), on(2.0, 9, 36, 0)], length: 4.0 };
+        assert_eq!(note_spans(&song, false), vec![NoteSpan { start: 0.0, end: 0.5, note: 60 }]);
+        assert_eq!(note_spans(&song, true), vec![NoteSpan { start: 0.25, end: 1.0, note: 36 }]);
+    }
 }

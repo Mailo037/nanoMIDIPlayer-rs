@@ -7,6 +7,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, ElementId, MouseButton, MouseDownEvent, Pixels, Point, Window, anchored, deferred, div, px};
 
 use super::RootView;
+use super::anim;
 use super::icons::{Icon, icon};
 use super::widgets::*;
 
@@ -82,8 +83,6 @@ pub struct ContextMenu {
     pub items: Vec<MenuItem>,
 }
 
-const S: &str = "MidiPlayer";
-
 impl RootView {
     /// Right-click handler that builds the menu when it is opened.
     pub fn menu_trigger(
@@ -92,8 +91,7 @@ impl RootView {
     ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
         let open = Self::handler(cx, move |this, pos: Point<Pixels>, _, cx| {
             let items = build(this);
-            this.open_drop = None;
-            this.context_menu = (!items.is_empty()).then_some(ContextMenu { position: pos, items });
+            this.open_menu(pos, items);
             cx.notify();
         });
         move |ev, window, cx| {
@@ -102,70 +100,75 @@ impl RootView {
         }
     }
 
-    pub fn close_menu(&mut self) -> bool {
-        self.context_menu.take().is_some()
+    pub fn open_menu(&mut self, position: Point<Pixels>, items: Vec<MenuItem>) {
+        self.open_drop = None;
+        self.menu_open = !items.is_empty();
+        self.context_menu = self.menu_open.then_some(ContextMenu { position, items });
     }
 
-    pub(super) fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Lets the menu fade out; false when none was open.
+    pub fn close_menu(&mut self) -> bool {
+        std::mem::take(&mut self.menu_open)
+    }
+
+    pub(super) fn render_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let open = self.menu_open;
+        let opacity = anim::fade("menu", open);
+        if !open && opacity < 0.01 {
+            self.context_menu = None;
+        }
         let menu = self.context_menu.as_ref()?;
-        let text_c = self.color(S, "TextColor");
-        let dim = self.color(S, "TextColorDisabled");
-        let danger = self.color(S, "StopColor");
-        let accent = self.color(S, "PlayColor");
-        let hover = self.color(S, "ButtonHoverColor");
-        let bg = super::pages::shade(self.color(S, "OptionDropdownBackground"), 0.03);
-        let border = super::pages::shade(self.color(S, "BackgroundColor"), 0.12);
+        let p = self.palette("MidiPlayer");
+        let hover = p.menu_hover;
 
         let mut list = div()
             .id("context-menu")
             .min_w(px(240.))
             .max_w(px(340.))
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .rounded(px(12.))
-            .p(px(5.))
+            .bg(p.menu)
+            .rounded(px(R))
+            .p(px(6.))
             .flex()
             .flex_col()
             .shadow_lg()
-            .occlude()
+            .opacity(opacity)
+            .when(open, |d| d.occlude())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
         for (i, item) in menu.items.iter().enumerate() {
             list = list.child(match item {
-                MenuItem::Separator => div().my(px(4.)).mx(px(6.)).h(px(1.)).bg(border).into_any_element(),
+                MenuItem::Separator => div().my(px(6.)).mx(px(8.)).h(px(1.)).bg(p.menu_hover).into_any_element(),
                 MenuItem::Title(t) => div()
-                    .px(px(10.))
-                    .pt(px(6.))
-                    .pb(px(2.))
-                    .child(text(&self.theme, t.clone(), 11.0, dim))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .child(text(&self.theme, t.clone(), 12.0, p.t2).whitespace_nowrap())
                     .into_any_element(),
                 MenuItem::Action { icon: glyph, label, hint, enabled, danger: is_danger, checked, .. } => {
-                    let color = if !enabled { dim } else if *is_danger { danger } else { text_c };
+                    let color = if *is_danger { p.danger } else { p.t1 };
                     let lead = match checked {
-                        Some(true) => Some(icon(Icon::Check, 15.0, accent)),
+                        Some(true) => Some(icon(Icon::Check, 16.0, p.t1)),
                         Some(false) => None,
-                        None => glyph.map(|g| icon(g, 15.0, color)),
+                        None => glyph.map(|g| icon(g, 16.0, color)),
                     };
                     div()
                         .id(ElementId::NamedInteger("menu-item".into(), i as u64))
                         .h(px(32.))
                         .px(px(8.))
-                        .rounded(px(8.))
+                        .rounded(px(R_SM))
                         .flex()
                         .items_center()
                         .gap(px(8.))
                         .child(div().w(px(18.)).flex().justify_center().when_some(lead, |d, l| d.child(l)))
-                        .child(div().flex_1().min_w_0().overflow_hidden().child(text(&self.theme, ellipsize(label, 13.0, 250.0), 13.0, color).font_weight(gpui::FontWeight::NORMAL).whitespace_nowrap()))
-                        .when(!hint.is_empty(), |d| d.child(text(&self.theme, hint.clone(), 11.0, dim).whitespace_nowrap()))
-                        .when(*enabled, |d| {
+                        .child(div().flex_1().min_w_0().overflow_hidden().child(text(&self.theme, ellipsize(label, 13.0, 250.0), 13.0, color).whitespace_nowrap()))
+                        .when(!hint.is_empty(), |d| d.child(text(&self.theme, hint.clone(), 12.0, p.t2).whitespace_nowrap()))
+                        .when(!enabled, |d| d.opacity(0.4))
+                        .when(*enabled && open, |d| {
                             d.cursor_pointer().hover(move |s| s.bg(hover)).on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                if let Some(menu) = this.context_menu.take() {
-                                    if let Some(MenuItem::Action { action, .. }) = menu.items.get(i) {
-                                        let action = action.clone();
-                                        action(this, window, cx);
-                                    }
+                                this.close_menu();
+                                if let Some(MenuItem::Action { action, .. }) = this.context_menu.as_ref().and_then(|m| m.items.get(i)) {
+                                    let action = action.clone();
+                                    action(this, window, cx);
                                 }
                                 cx.notify();
                             }))

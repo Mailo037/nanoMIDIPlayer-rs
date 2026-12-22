@@ -42,7 +42,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist-out | Out-Null
           Copy-Item target/dist/nanoMIDIPlayer.exe "dist-out/nanoMIDIPlayer-$env:TAG-windows-x64.exe"
-          Compress-Archive -Path target/dist/nanoMIDIPlayer.exe, README.md, LICENSE -DestinationPath "dist-out/nanoMIDIPlayer-$env:TAG-windows-x64.zip"
+          Compress-Archive -Path target/dist/nanoMIDIPlayer.exe, README.md, LICENSE, assets/fonts/Figtree-OFL.txt -DestinationPath "dist-out/nanoMIDIPlayer-$env:TAG-windows-x64.zip"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -79,7 +79,7 @@ jobs:
           mkdir -p dist-out
           # The bare binary is what the built-in updater downloads.
           cp target/dist/nanoMIDIPlayer "dist-out/nanoMIDIPlayer-$TAG-linux-x64"
-          tar -czf "dist-out/nanoMIDIPlayer-$TAG-linux-x64.tar.gz" -C target/dist nanoMIDIPlayer -C "$GITHUB_WORKSPACE" README.md LICENSE
+          tar -czf "dist-out/nanoMIDIPlayer-$TAG-linux-x64.tar.gz" -C target/dist nanoMIDIPlayer -C "$GITHUB_WORKSPACE" README.md LICENSE assets/fonts/Figtree-OFL.txt
 
       - uses: actions/upload-artifact@v4
         with:

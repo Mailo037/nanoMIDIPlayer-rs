@@ -1,6 +1,11 @@
 # Agent instructions
 
-Rust + GPUI rebuild of nanoMIDIPlayer (Windows). Read `README.md` for the architecture.
+Rust + GPUI rebuild of nanoMIDIPlayer for Windows, Linux and macOS.
+
+- [BUILD.md](BUILD.md): building, code structure, platforms, releases.
+- [DESIGN.md](DESIGN.md): design language, tokens, components, icons. Read it before changing the UI.
+- `README.md` is only for users: what the app does. No build or code details there.
+- Everything in the app and the docs is in English, in plain words.
 
 ## Building
 - Use `cargo build --release` for normal work. It is incremental and fast after the first build.

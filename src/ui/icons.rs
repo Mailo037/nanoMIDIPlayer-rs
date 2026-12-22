@@ -4,7 +4,9 @@
 use std::borrow::Cow;
 
 use gpui::prelude::*;
-use gpui::{AssetSource, Hsla, SharedString, Svg, px, svg};
+use gpui::{AssetSource, Div, Hsla, SharedString, Svg, div, px, svg};
+
+use super::anim;
 
 macro_rules! icons {
     ($($variant:ident => $file:literal),* $(,)?) => {
@@ -14,6 +16,8 @@ macro_rules! icons {
         }
 
         impl Icon {
+            const ALL: &'static [Icon] = &[$(Icon::$variant),*];
+
             fn path(self) -> &'static str {
                 match self {
                     $(Icon::$variant => concat!("icons/", $file, ".svg")),*
@@ -78,4 +82,17 @@ impl AssetSource for Assets {
 /// A square icon in the given color.
 pub fn icon(icon: Icon, size: f32, color: Hsla) -> Svg {
     svg().path(icon.path()).w(px(size)).h(px(size)).flex_shrink_0().text_color(color)
+}
+
+/// Like [`icon`], but cross-fades when the icon behind `key` changes (play to pause, …).
+pub fn swapping_icon(key: &str, glyph: Icon, size: f32, color: Hsla) -> Div {
+    let (previous, p) = anim::track(&format!("icon-{key}"), glyph as i64, anim::FAST);
+    let old = Icon::ALL.get(previous as usize).copied().filter(|_| p < 1.0);
+    div()
+        .relative()
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .when_some(old, |d, old| d.child(icon(old, size, color).absolute().opacity(1.0 - p)))
+        .child(icon(glyph, size, color).absolute().opacity(p))
 }

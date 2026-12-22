@@ -104,6 +104,12 @@ pub fn current_toast() -> Option<String> {
     t.as_ref().map(|(m, _)| m.clone())
 }
 
+/// 0..1: toasts fade in and out.
+pub fn toast_opacity() -> f32 {
+    let age = TOAST.lock().as_ref().map_or(TOAST_SECS, |(_, at)| at.elapsed().as_secs_f32());
+    (age / 0.15).min((TOAST_SECS - age) / 0.25).clamp(0.0, 1.0)
+}
+
 pub fn toast_version() -> u64 {
     TOAST_VERSION.load(Ordering::Relaxed)
 }

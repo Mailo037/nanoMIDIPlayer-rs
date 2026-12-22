@@ -15,9 +15,12 @@ pub const DEFAULT_THEME: &str = include_str!("../assets/defaultTheme.json");
 pub const REMOTE_THEME_LIST: &str =
     "https://raw.githubusercontent.com/NotHammer043/nanoMIDIPlayer/refs/heads/main/api/theme.json";
 
+/// Family name of the fonts in `assets/fonts`.
+const UI_FONT: &str = "Figtree";
+
 #[derive(Clone, Default)]
 pub struct Icons {
-    /// Logo shown at the top of the sidebar.
+    /// Logo of a custom theme, shown in the title bar instead of the app's own.
     pub banner: Option<Arc<Image>>,
 }
 
@@ -25,7 +28,7 @@ pub struct Theme {
     pub name: String,
     /// The theme's own font (monospace in the stock themes); only used for the log.
     pub font: String,
-    /// Font of the interface: the system UI font, so the app looks native and modern.
+    /// Font of the interface, shipped with the app (see `ui::load_fonts`).
     pub ui_font: String,
     colors: HashMap<String, HashMap<String, Hsla>>,
     pub icons: Icons,
@@ -109,10 +112,21 @@ pub fn sniff_format(bytes: &[u8]) -> Option<ImageFormat> {
     }
 }
 
+/// The stock dark theme as shipped by the original app and by older versions of this one.
+/// It is still in many data folders and on the theme server.
+fn is_old_default(json: &Value) -> bool {
+    let player = &json["Theme"]["MidiPlayer"];
+    json["Name"].as_str() == Some("Dark (Default)")
+        && player["BackgroundColor"].as_str() == Some("#0a0a0a")
+        && player["PlayColor"].as_str() == Some("#008000")
+}
+
 impl Theme {
     pub fn from_json(text: &str) -> anyhow::Result<Theme> {
         let json: Value = serde_json::from_str(text)?;
         let default: Value = serde_json::from_str(DEFAULT_THEME)?;
+        // The old stock theme gets today's colors; every other theme is used as it is.
+        let json = if is_old_default(&json) { default.clone() } else { json };
         let t = json.get("Theme").ok_or_else(|| anyhow::anyhow!("missing Theme"))?;
         let dt = &default["Theme"];
 
@@ -147,19 +161,14 @@ impl Theme {
             .unwrap_or("Consolas")
             .to_string();
 
-        let icon = |name: &str| {
-            t["Icons"][name]
-                .as_str()
-                .and_then(decode_image)
-                .or_else(|| dt["Icons"][name].as_str().and_then(decode_image))
-        };
-        let icons = Icons { banner: icon("banner") };
+        let banner = t["Icons"]["banner"].as_str().filter(|b| Some(*b) != dt["Icons"]["banner"].as_str());
+        let icons = Icons { banner: banner.and_then(decode_image) };
 
         let nav = &t["Navigation"];
         Ok(Theme {
             name: json["Name"].as_str().unwrap_or("Unknown").to_string(),
             font,
-            ui_font: ui_font().to_string(),
+            ui_font: UI_FONT.to_string(),
             colors,
             icons,
             watermark_ln1: nav["CustomThemeWatermarkLN1"].as_str().unwrap_or("").to_string(),
@@ -193,16 +202,6 @@ impl Theme {
             .and_then(|s| s.get(key))
             .copied()
             .unwrap_or_else(|| gpui::white())
-    }
-}
-
-fn ui_font() -> &'static str {
-    if cfg!(target_os = "macos") {
-        ".SystemUIFont"
-    } else if cfg!(target_os = "linux") {
-        "Noto Sans"
-    } else {
-        "Segoe UI"
     }
 }
 
@@ -256,4 +255,22 @@ pub fn install_theme(name: &str, remote: &[(String, String)]) -> anyhow::Result<
 pub fn force_api_theme() -> Option<Theme> {
     let (default, list) = fetch_remote_list().ok()?;
     install_theme(&default, &list).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_stock_theme_gets_the_new_colors() {
+        let old = r##"{"Name":"Dark (Default)","Theme":{"MidiPlayer":{"BackgroundColor":"#0a0a0a","PlayColor":"#008000"}}}"##;
+        let new = Theme::default_theme().color("MidiPlayer", "PlayColor");
+        assert_eq!(Theme::from_json(old).unwrap().color("MidiPlayer", "PlayColor"), new);
+    }
+
+    #[test]
+    fn custom_theme_keeps_its_colors() {
+        let custom = r##"{"Name":"Mine","Theme":{"MidiPlayer":{"BackgroundColor":"#0a0a0a","PlayColor":"#ff0000"}}}"##;
+        assert_eq!(Theme::from_json(custom).unwrap().color("MidiPlayer", "PlayColor"), parse_hex("#ff0000").unwrap());
+    }
 }

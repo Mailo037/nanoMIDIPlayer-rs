@@ -8,8 +8,6 @@ use crate::core::{Core, Target};
 pub enum Control {
     MidiSpeed,
     DrumsSpeed,
-    MidiFingers,
-    DrumsFingers,
     QwSustainCutoff,
     QwNoteLength,
     MidiNoteLength,
@@ -30,21 +28,17 @@ pub struct Spec {
     pub max: f64,
     pub default: f64,
     pub float: bool,
-    pub steps: Option<u32>,
     pub name: &'static str,
 }
 
 impl Control {
     pub fn spec(self) -> Spec {
         use Control::*;
-        let s = |from, to, min, max, default, float, name| Spec { from, to, min, max, default, float, steps: None, name };
+        let s = |from, to, min, max, default, float, name| Spec { from, to, min, max, default, float, name };
         match self {
-            MidiSpeed => s(1.0, 500.0, 1.0, 500.0, 100.0, false, "midiSpeedController"),
-            DrumsSpeed => s(1.0, 500.0, 1.0, 500.0, 100.0, false, "drumsSpeedController"),
-            MidiFingers | DrumsFingers => Spec {
-                steps: Some(10),
-                ..s(1.0, 11.0, 1.0, 11.0, 11.0, false, "")
-            },
+            // The slider covers the useful range; higher values can be typed.
+            MidiSpeed => s(1.0, 200.0, 1.0, 500.0, 100.0, false, "midiSpeedController"),
+            DrumsSpeed => s(1.0, 200.0, 1.0, 500.0, 100.0, false, "drumsSpeedController"),
             QwSustainCutoff => s(0.0, 127.0, 0.0, 127.0, 63.0, false, "midiToQWERTYSustainCutoff"),
             QwNoteLength => s(0.0, 10.0, 0.1, 10.0, 0.1, true, "midiToQWERTYNoteLength"),
             MidiNoteLength => s(0.0, 10.0, 0.1, 10.0, 0.1, true, "midiNoteLength"),
@@ -63,8 +57,6 @@ impl Control {
         match self {
             MidiSpeed => (core.piano.speed() * 100.0).round(),
             DrumsSpeed => (core.drums.speed() * 100.0).round(),
-            MidiFingers => c.midi_player.finger_limit as f64,
-            DrumsFingers => c.drums.finger_limit as f64,
             QwSustainCutoff => c.midi_to_qwerty.sustain_cutoff,
             QwNoteLength => c.midi_to_qwerty.custom_hold_length.note_length,
             MidiNoteLength => c.midi_player.custom_hold_length.note_length,
@@ -83,8 +75,6 @@ impl Control {
         match self {
             MidiSpeed => core.set_speed(Target::Midi, v),
             DrumsSpeed => core.set_speed(Target::Drums, v),
-            MidiFingers => set(|c, v| c.midi_player.finger_limit = v.round() as i64),
-            DrumsFingers => set(|c, v| c.drums.finger_limit = v.round() as i64),
             QwSustainCutoff => set(|c, v| c.midi_to_qwerty.sustain_cutoff = v),
             QwNoteLength => set(|c, v| c.midi_to_qwerty.custom_hold_length.note_length = v),
             MidiNoteLength => set(|c, v| c.midi_player.custom_hold_length.note_length = v),
@@ -106,25 +96,23 @@ impl Control {
         }
     }
 
+    /// Shown after the value.
+    pub fn unit(self) -> &'static str {
+        if matches!(self, Control::MidiSpeed | Control::DrumsSpeed) { "%" } else { "" }
+    }
+
     fn normalize(self, v: f64) -> f64 {
         if self.spec().float { (v * 100.0).round() / 100.0 } else { v.trunc() }
     }
 
     fn log(self, v: f64) {
-        let name = self.spec().name;
-        if !name.is_empty() {
-            crate::console::log(format!("{name} set to {}", self.format(v)));
-        }
+        crate::console::log(format!("{} set to {}", self.spec().name, self.format(v)));
     }
 
     /// Value from a slider fraction (0..1), clamped to the valid range.
     pub fn set_from_fraction(self, core: &Core, fraction: f32) {
         let spec = self.spec();
-        let mut v = spec.from + (spec.to - spec.from) * fraction.clamp(0.0, 1.0) as f64;
-        if let Some(steps) = spec.steps {
-            let step = (spec.to - spec.from) / steps as f64;
-            v = spec.from + ((v - spec.from) / step).round() * step;
-        }
+        let v = spec.from + (spec.to - spec.from) * fraction.clamp(0.0, 1.0) as f64;
         let v = self.normalize(v).clamp(spec.min, spec.max);
         if (v - self.get(core)).abs() > f64::EPSILON {
             self.write(core, v);
@@ -135,10 +123,11 @@ impl Control {
     /// Value typed into the entry; ignored unless valid (original `updateFromEntry`).
     pub fn set_from_text(self, core: &Core, text: &str) {
         let spec = self.spec();
+        let text = text.trim().trim_end_matches('%').trim_end();
         let parsed = if spec.float {
-            text.trim().parse::<f64>().ok()
+            text.parse::<f64>().ok()
         } else {
-            text.trim().parse::<i64>().ok().map(|v| v as f64)
+            text.parse::<i64>().ok().map(|v| v as f64)
         };
         if let Some(v) = parsed.map(|v| self.normalize(v)) {
             if (spec.min..=spec.max).contains(&v) {

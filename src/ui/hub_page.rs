@@ -3,11 +3,12 @@
 use std::sync::atomic::Ordering;
 
 use gpui::prelude::*;
-use gpui::{Context, Div, ElementId, MouseButton, Window, div, img, px};
+use gpui::{AnyElement, Context, Div, FontWeight, MouseButton, ObjectFit, Pixels, Point, Window, div, img, px};
 
 use super::icons::{Icon, icon};
+use super::palette::{Kind, Palette, shade};
 use super::widgets::*;
-use super::{DropId, EntryId, MenuItem, RootView};
+use super::{DropId, DropdownOptions, EntryId, HubView, MenuItem, RootView};
 use crate::{console, net};
 use crate::core::{Tab, Target};
 use crate::hub::{self, HubStatus, SortMode};
@@ -15,6 +16,8 @@ use crate::preview::PreviewState;
 use crate::slots;
 
 const S: &str = "MIDIHub";
+/// Edge of the buttons on a song card.
+const CARD_BUTTON: f32 = 32.0;
 
 impl RootView {
     pub fn ensure_hub_loaded(&mut self) {
@@ -89,240 +92,188 @@ impl RootView {
         self.hub_version.fetch_add(1, Ordering::Release);
     }
 
-    /// Favorite, preview, open-page and download buttons for one song (`size` = button edge).
-    fn hub_actions(&self, index: usize, midi: &hub::HubMidi, key: &str, size: f32, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+    /// Small square button on a song card.
+    fn card_button(&self, id: String, colors: ButtonColors, glyph: Icon, tooltip: &'static str, on: ClickHandler) -> AnyElement {
+        let spec = ButtonSpec { id: id.into(), label: "".into(), height: CARD_BUTTON, enabled: true, colors, icon: Some(glyph), key: None };
+        self.tip(button(&self.theme, spec, on), tooltip).into_any_element()
+    }
+
+    fn toggle_preview(&self, key: &str, file: &str) {
+        if self.preview.state_of(key).is_some() {
+            self.preview.stop();
+        } else {
+            self.preview.start(key.to_string(), file.to_string(), self.hub_version.clone());
+        }
+        self.hub_version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Favorite, preview, more and download buttons of one song.
+    fn hub_actions(&self, index: usize, midi: &hub::HubMidi, key: &str, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
         let mut out = Vec::new();
-        let icon_size = (size * 0.5).round();
+        let ghost = p.button(Kind::Ghost);
+        let active = ButtonColors { text: p.accent_soft, ..ghost };
 
         let favorite = self.hub.lock().is_favorite(key);
         let fav_key = key.to_string();
-        let (fav_bg, fav_hover) = if favorite {
-            ("DownloadButtonColor", "DownloadButtonHoverColor")
-        } else {
-            ("NextButtonColor", "NextButtonHoverColor")
-        };
-        let fav = button(
-            &self.theme,
-            ButtonSpec {
-                id: ElementId::NamedInteger("hub-fav".into(), index as u64),
-                label: "".into(),
-                width: size,
-                height: size,
-                enabled: true,
-                colors: self.button_colors(S, fav_bg, fav_hover),
-                icon: Some((if favorite { Icon::StarFilled } else { Icon::Star }, icon_size)),
-            },
+        out.push(self.card_button(
+            format!("hub-fav-{index}"),
+            if favorite { active } else { ghost },
+            if favorite { Icon::StarFilled } else { Icon::Star },
+            if favorite { "Remove from favorites" } else { "Add to favorites" },
             Self::click(cx, move |this, _, cx| {
                 this.hub.lock().toggle_favorite(fav_key.clone());
                 this.hub_version.fetch_add(1, Ordering::Release);
                 cx.notify();
             }),
-        );
-        out.push(with_tooltip(fav, self.tooltips(), if favorite { "Remove from favorites" } else { "Add to favorites" }, &self.theme).into_any_element());
+        ));
 
-        if let Some(file) = midi.midi_filename.clone().filter(|f| !f.is_empty()) {
+        let file = midi.midi_filename.clone().filter(|f| !f.is_empty());
+        if let Some(file) = file.clone() {
             let state = self.preview.state_of(key);
-            let (label, glyph, tooltip) = match state {
-                Some(PreviewState::Loading) => ("…", None, "Loading the preview…"),
-                Some(PreviewState::Playing) => ("", Some(Icon::Stop), "Stop the preview"),
-                None => ("", Some(Icon::Play), "Listen to the first 30 seconds"),
-            };
             let preview_key = key.to_string();
-            let play = button(
-                &self.theme,
-                ButtonSpec {
-                    id: ElementId::NamedInteger("hub-preview".into(), index as u64),
-                    label: label.into(),
-                    width: size,
-                    height: size,
-                    enabled: true,
-                    colors: self.button_colors(
-                        S,
-                        if state.is_some() { "DownloadButtonColor" } else { "NextButtonColor" },
-                        if state.is_some() { "DownloadButtonHoverColor" } else { "NextButtonHoverColor" },
-                    ),
-                    icon: glyph.map(|g| (g, icon_size)),
+            out.push(self.card_button(
+                format!("hub-preview-{index}"),
+                if state.is_some() { active } else { ghost },
+                if state.is_some() { Icon::Stop } else { Icon::Play },
+                match state {
+                    Some(PreviewState::Loading) => "Loading the preview",
+                    Some(PreviewState::Playing) => "Stop the preview",
+                    None => "Listen to the first 30 seconds",
                 },
                 Self::click(cx, move |this, _, cx| {
-                    if this.preview.state_of(&preview_key).is_some() {
-                        this.preview.stop();
-                    } else {
-                        this.preview.start(preview_key.clone(), file.clone(), this.hub_version.clone());
-                    }
-                    this.hub_version.fetch_add(1, Ordering::Release);
+                    this.toggle_preview(&preview_key, &file);
                     cx.notify();
                 }),
-            );
-            out.push(with_tooltip(play, self.tooltips(), tooltip, &self.theme).into_any_element());
+            ));
         }
 
-        if let Some(url) = midi.page_url() {
-            let open = button(
-                &self.theme,
-                ButtonSpec {
-                    id: ElementId::NamedInteger("hub-open".into(), index as u64),
-                    label: "".into(),
-                    width: size,
-                    height: size,
-                    enabled: true,
-                    colors: self.button_colors(S, "NextButtonColor", "NextButtonHoverColor"),
-                    icon: Some((Icon::External, icon_size)),
-                },
-                Self::click(cx, move |_, _, _| net::open_url(&url)),
-            );
-            out.push(with_tooltip(open, self.tooltips(), "Open on nanomidi.net", &self.theme).into_any_element());
-        }
+        let song = midi.clone();
+        let open_menu = Self::handler(cx, move |this, pos: Point<Pixels>, _, cx| {
+            let items = this.hub_song_menu(&song);
+            this.open_menu(pos, items);
+            cx.notify();
+        });
+        out.push(self.card_button(
+            format!("hub-more-{index}"),
+            ghost,
+            Icon::More,
+            "More",
+            Box::new(move |ev, window, cx| open_menu(ev.position(), window, cx)),
+        ));
 
-        if let Some(file) = midi.midi_filename.clone().filter(|f| !f.is_empty()) {
-            let dl = button(
-                &self.theme,
-                ButtonSpec {
-                    id: ElementId::NamedInteger("hub-dl".into(), index as u64),
-                    label: "".into(),
-                    width: size,
-                    height: size,
-                    enabled: true,
-                    colors: self.button_colors(S, "DownloadButtonColor", "DownloadButtonHoverColor"),
-                    icon: Some((Icon::Download, icon_size)),
-                },
+        if let Some(file) = file {
+            out.push(self.card_button(
+                format!("hub-dl-{index}"),
+                p.button(Kind::Primary),
+                Icon::Download,
+                "Download and open under Play a song",
                 Self::click(cx, move |this, _, cx| this.hub_load(file.clone(), false, cx)),
-            );
-            out.push(with_tooltip(dl, self.tooltips(), "Download and open under Play a song", &self.theme).into_any_element());
+            ));
         }
         out
     }
 
     /// One line of card text, shortened with "…" to `max_w` (see [`ellipsize`]).
-    fn card_line(&self, s: &str, size: f32, max_w: f32) -> Div {
-        text(&self.theme, ellipsize(s, size, max_w), size, self.color(S, "TextColor")).whitespace_nowrap().overflow_hidden()
+    fn card_line(&self, s: &str, size: f32, max_w: f32, color: gpui::Hsla) -> Div {
+        text(&self.theme, ellipsize(s, size, max_w), size, color).whitespace_nowrap().overflow_hidden()
     }
 
-    /// Secondary card text (artist, arranger, uploader): smaller and dimmer than the title.
-    fn card_detail(&self, s: &str, size: f32, max_w: f32, strength: f32) -> Div {
-        let c = self.color(S, "TextColor");
-        text(&self.theme, ellipsize(s, size, max_w), size, gpui::Hsla { a: c.a * strength, ..c })
-            .font_weight(gpui::FontWeight::NORMAL)
-            .whitespace_nowrap()
-            .overflow_hidden()
-    }
-
-    fn cover(&self, image: Option<std::sync::Arc<gpui::Image>>, size: f32) -> Div {
-        let mut art = div()
+    fn cover(&self, image: Option<std::sync::Arc<gpui::Image>>, size: f32, p: &Palette) -> Div {
+        div()
             .w(px(size))
             .h(px(size))
             .flex_shrink_0()
-            .rounded(px(10.))
-            .overflow_hidden()
-            .bg(super::pages::shade(self.color(S, "MidiCardBackColor"), 0.06));
-        if let Some(image) = image {
-            art = art.child(img(image).w(px(size)).h(px(size)));
-        }
-        art
+            .rounded(px(R_SM))
+            .bg(p.s2)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(match image {
+                Some(image) => img(image).w(px(size)).h(px(size)).rounded(px(R_SM)).object_fit(ObjectFit::Cover).into_any_element(),
+                None => icon(Icon::Music, (size * 0.3).clamp(16.0, 28.0), shade(p.s2, 0.16)).into_any_element(),
+            })
     }
 
-    /// Card for one song in the current view mode. Text always shrinks/truncates,
-    /// so the buttons keep their size and never get pushed out of the card.
-    fn hub_card(&self, index: usize, midi: &hub::HubMidi, image: Option<std::sync::Arc<gpui::Image>>, width: f32, cx: &mut Context<Self>) -> Div {
+    /// Card for one song in the current view mode. Text always shortens, so the buttons
+    /// keep their size and never get pushed out of the card.
+    fn hub_card(&self, index: usize, midi: &hub::HubMidi, image: Option<std::sync::Arc<gpui::Image>>, width: f32, p: &Palette, cx: &Context<Self>) -> Div {
         let key = midi.key();
         let slot = slots::slot_of(&key);
-        let arranger = midi.arranger.as_deref().filter(|a| !a.is_empty()).unwrap_or("unknown");
-        let hotkey = slot.map(|n| format!("Hotkey: Alt+{}", n + 1));
+        let actions = self.hub_actions(index, midi, &key, p, cx);
+        let actions_w = actions.len() as f32 * (CARD_BUTTON + 4.0);
 
         // Right-click opens the song menu (play, download, favorite, hotkey slot, …).
         let menu_song = midi.clone();
         let base = div()
             .on_mouse_down(MouseButton::Right, Self::menu_trigger(cx, move |this| this.hub_song_menu(&menu_song)))
-            .rounded(px(R_CARD))
-            .bg(self.color(S, "MidiCardBackColor"))
-            .overflow_hidden();
+            .rounded(px(R))
+            .bg(p.s1)
+            .flex();
+        let title = |size: f32, w: f32| self.card_line(&midi.name, size, w, p.t1).font_weight(FontWeight::SEMIBOLD);
+        let row = div().flex_shrink_0().flex().items_center().gap(px(4.)).children(actions);
+        let hotkey = |w: f32| slot.map(|n| self.card_line(&format!("Alt+{}", n + 1), 12.0, w, p.accent_soft));
 
         let card = match self.hub_view {
-            super::HubView::List => {
-                // card padding 16 + cover 92 + gaps 28 + buttons 64
-                let text_w = width - 212.0;
-                let mut info = div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .gap(px(4.))
-                    .child(self.card_line(&midi.name, 15.0, text_w))
-                    .child(self.card_detail(&midi.artists, 12.0, text_w, 0.8))
-                    .child(self.card_detail(&format!("Arranged by {arranger}"), 11.0, text_w, 0.55))
-                    .child(self.card_detail(&format!("Uploaded by {}", midi.uploader), 11.0, text_w, 0.55));
-                if let Some(h) = &hotkey {
-                    info = info.child(text(&self.theme, h.clone(), 11.0, self.color(S, "DownloadButtonColor")));
-                }
-                let mut actions = div().w(px(64.)).flex_shrink_0().flex().flex_wrap().content_center().gap(px(4.));
-                for a in self.hub_actions(index, midi, &key, 30.0, cx) {
-                    actions = actions.child(a);
-                }
-                base.flex()
-                    .items_center()
-                    .gap(px(14.))
-                    .p(px(10.))
-                    .child(self.cover(image, 92.0))
-                    .child(info)
-                    .child(actions)
-            }
-            super::HubView::Compact => {
-                // padding 12 + cover 40 + gaps 20 + up to four 26 px buttons
-                let text_w = width - 200.0;
-                let mut actions = div().flex_shrink_0().flex().items_center().gap(px(4.));
-                for a in self.hub_actions(index, midi, &key, 26.0, cx) {
-                    actions = actions.child(a);
-                }
-                let subtitle = match &hotkey {
-                    Some(h) => format!("{} · {h}", midi.artists),
-                    None => midi.artists.clone(),
+            HubView::List => {
+                let text_w = width - 72.0 - 40.0 - actions_w;
+                let credits = match midi.arranger.as_deref().filter(|a| !a.is_empty()) {
+                    Some(arranger) if arranger == midi.uploader => format!("Arranged and uploaded by {arranger}"),
+                    Some(arranger) => format!("Arranged by {arranger}, uploaded by {}", midi.uploader),
+                    None => format!("Uploaded by {}", midi.uploader),
                 };
-                base.flex()
-                    .items_center()
-                    .gap(px(10.))
+                base.items_center()
+                    .gap(px(12.))
                     .p(px(8.))
-                    .child(self.cover(image, 40.0))
+                    .pr(px(12.))
+                    .child(self.cover(image, 72.0, p))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(self.card_line(&midi.name, 13.0, text_w))
-                            .child(self.card_detail(&subtitle, 11.0, text_w, 0.6)),
+                            .child(title(15.0, text_w))
+                            .child(self.card_line(&midi.artists, 13.0, text_w, p.t2))
+                            .child(self.card_line(&credits, 12.0, text_w, p.t2))
+                            .children(hotkey(text_w)),
                     )
-                    .child(actions)
+                    .child(row)
             }
-            super::HubView::Grid => {
-                let mut actions = div().flex().items_center().justify_center().gap(px(4.));
-                for a in self.hub_actions(index, midi, &key, 26.0, cx) {
-                    actions = actions.child(a);
-                }
-                let tile_w = width;
-                base.w(px(tile_w))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
+            HubView::Compact => {
+                let text_w = width - 40.0 - 40.0 - actions_w;
+                let subtitle = match slot {
+                    Some(n) => format!("{}, Alt+{}", midi.artists, n + 1),
+                    None => midi.artists.clone(),
+                };
+                base.items_center()
+                    .gap(px(12.))
                     .p(px(8.))
-                    .child(self.cover(image, tile_w - 16.0))
-                    .child(self.card_line(&midi.name, 13.0, tile_w - 16.0))
-                    .child(self.card_detail(&midi.artists, 11.0, tile_w - 16.0, 0.6))
-                    .child(actions)
+                    .pr(px(12.))
+                    .child(self.cover(image, 40.0, p))
+                    .child(div().flex_1().min_w_0().child(title(13.0, text_w)).child(self.card_line(&subtitle, 12.0, text_w, p.t2)))
+                    .child(row)
+            }
+            HubView::Grid => {
+                let inner = width - 16.0;
+                base.w(px(width))
+                    .flex_shrink_0()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(8.))
+                    .child(self.cover(image, inner, p))
+                    .child(div().min_w_0().child(title(13.0, inner)).child(self.card_line(&midi.artists, 12.0, inner, p.t2)))
+                    .child(row.justify_center())
             }
         };
 
         if self.slot_picker.as_deref() != Some(key.as_str()) || midi.midi_filename.as_deref().is_none_or(str::is_empty) {
             return card;
         }
-        div().flex().flex_col().gap(px(4.)).child(card).child(self.slot_picker_row(midi, slot, cx))
+        div().flex().flex_col().gap(px(4.)).child(card).child(self.slot_picker_row(midi, slot, p, cx))
     }
 
     /// Downloads a song and loads it into the MIDI Player (optionally starting it).
     fn hub_load(&mut self, file: String, play: bool, cx: &mut Context<Self>) {
         let core = self.core.clone();
-        console::toast("Downloading…");
+        console::toast("Downloading");
         std::thread::spawn(move || match hub::download_midi(&file) {
             Ok(path) => {
                 core.use_file(Target::Midi, &path);
@@ -330,7 +281,7 @@ impl RootView {
                 console::insert(path.display().to_string());
                 if play {
                     core.start(Target::Midi);
-                    console::toast("Playing — click into your game");
+                    console::toast("Playing. Click into your game.");
                 } else {
                     console::toast("Song loaded");
                 }
@@ -351,22 +302,17 @@ impl RootView {
         let slot = slots::slot_of(&key);
         let previewing = self.preview.state_of(&key).is_some();
         let url = midi.page_url();
-        let title = if midi.artists.is_empty() { midi.name.clone() } else { format!("{} · {}", midi.name, midi.artists) };
+        let title = if midi.artists.is_empty() { midi.name.clone() } else { format!("{} by {}", midi.name, midi.artists) };
 
         let (f1, f2, f3) = (file.clone().unwrap_or_default(), file.clone().unwrap_or_default(), file.clone().unwrap_or_default());
         let (k1, k2, k3, k4) = (key.clone(), key.clone(), key.clone(), key.clone());
         let (u1, u2) = (url.clone().unwrap_or_default(), url.clone().unwrap_or_default());
         let mut items = vec![
-            MenuItem::title(ellipsize(&title, 10.0, 240.0)),
+            MenuItem::title(ellipsize(&title, 12.0, 260.0)),
             MenuItem::new(Icon::Play, "Play now", move |this, _, cx| this.hub_load(f1.clone(), true, cx)).enabled(has_file),
             MenuItem::new(Icon::Download, "Load without playing", move |this, _, cx| this.hub_load(f2.clone(), false, cx)).enabled(has_file),
             MenuItem::new(if previewing { Icon::Stop } else { Icon::Music }, if previewing { "Stop the preview" } else { "Listen to the first 30 seconds" }, move |this, _, cx| {
-                if this.preview.state_of(&k1).is_some() {
-                    this.preview.stop();
-                } else {
-                    this.preview.start(k1.clone(), f3.clone(), this.hub_version.clone());
-                }
-                this.hub_version.fetch_add(1, Ordering::Release);
+                this.toggle_preview(&k1, &f3);
                 cx.notify();
             })
             .enabled(has_file),
@@ -377,7 +323,7 @@ impl RootView {
                 this.hub_version.fetch_add(1, Ordering::Release);
                 cx.notify();
             }),
-            MenuItem::new(Icon::Keycap, match slot { Some(n) => format!("Hotkey: Alt+{} (change…)", n + 1), None => "Assign a hotkey (Alt+1 to 9)…".into() }, move |this, _, cx| {
+            MenuItem::new(Icon::Keycap, match slot { Some(n) => format!("Change hotkey Alt+{}", n + 1), None => "Assign a hotkey (Alt+1 to 9)".into() }, move |this, _, cx| {
                 this.slot_picker = Some(k3.clone());
                 this.hub_version.fetch_add(1, Ordering::Release);
                 cx.notify();
@@ -401,127 +347,45 @@ impl RootView {
         items
     }
 
-    /// Small button group for switching between List / Compact / Grid.
-    fn hub_view_switch(&self, cx: &mut Context<Self>) -> Div {
-        let on = self.color(S, "DownloadButtonColor");
-        let off = self.color(S, "NextButtonColor");
-        let hover = self.color(S, "NextButtonHoverColor");
-        let text_c = self.color(S, "TextColor");
-        let mut row = div().flex().rounded_full().bg(off).p(px(2.)).gap(px(2.));
-        for (i, (glyph, mode, tip)) in [
-            (Icon::ViewList, super::HubView::List, "Large cards"),
-            (Icon::ViewCompact, super::HubView::Compact, "Compact list"),
-            (Icon::ViewGrid, super::HubView::Grid, "Grid"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let selected = self.hub_view == mode;
-            let seg = div()
-                .id(ElementId::NamedInteger("hub-view".into(), i as u64))
-                .w(px(32.))
-                .h(px(26.))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(selected, |d| d.bg(on))
-                .when(!selected, |d| d.cursor_pointer().hover(move |s| s.bg(hover)))
-                .child(icon(glyph, 14.0, text_c))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.hub_view = mode;
-                    this.slot_picker = None;
-                    this.hub_version.fetch_add(1, Ordering::Release);
-                    cx.notify();
-                }));
-            row = row.child(with_tooltip(seg, self.tooltips(), tip, &self.theme));
-        }
-        row
+    /// Buttons of which exactly one is active, in a common box.
+    fn segments(&self, p: &Palette, children: Vec<AnyElement>) -> Div {
+        div().flex().flex_shrink_0().rounded(px(R)).bg(p.s1).p(px(4.)).gap(px(4.)).children(children)
     }
 
-    /// Row of Alt+1…9 buttons for assigning the song a global hotkey slot.
-    fn slot_picker_row(&self, midi: &hub::HubMidi, current: Option<usize>, cx: &mut Context<Self>) -> Div {
-        let text_color = self.color(S, "TextColor");
-        let mut row = div()
-            .p(px(6.))
-            .rounded(px(R_CONTROL))
-            .bg(self.color(S, "PageControlFrameBackground"))
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .child(lines(&self.theme, "Alt +", 12.0, text_color).mr(px(4.)));
-        for n in 0..slots::SLOT_COUNT {
-            let active = current == Some(n);
-            let (bg, hover) = if active {
-                ("DownloadButtonColor", "DownloadButtonHoverColor")
-            } else {
-                ("NextButtonColor", "NextButtonHoverColor")
-            };
-            let song = midi.clone();
-            row = row.child(button(
-                &self.theme,
-                ButtonSpec {
-                    id: ElementId::NamedInteger("hub-slot".into(), n as u64),
-                    label: format!("{}", n + 1).into(),
-                    width: 26.0,
-                    height: 26.0,
-                    enabled: true,
-                    colors: self.button_colors(S, bg, hover),
-                    icon: None,
-                },
-                Self::click(cx, move |this, _, cx| {
-                    if active {
-                        slots::clear_song(&song.key());
-                    } else {
-                        slots::assign(n, &song);
-                        console::insert(format!("Alt+{} → {}", n + 1, song.name));
-                        console::toast(format!("Alt+{} → {}", n + 1, song.name));
-                    }
-                    this.slot_picker = None;
-                    this.hub_version.fetch_add(1, Ordering::Release);
-                    cx.notify();
-                }),
-            ));
-        }
-        let close = button(
-            &self.theme,
-            ButtonSpec {
-                id: "hub-slot-close".into(),
-                label: "".into(),
-                width: 26.0,
-                height: 26.0,
-                enabled: true,
-                colors: self.button_colors(S, "PreviousButtonColor", "PreviousButtonHoverColor"),
-                icon: Some((Icon::Close, 13.0)),
-            },
-            Self::click(cx, |this, _, cx| {
-                this.slot_picker = None;
-                cx.notify();
-            }),
-        );
-        row.child(div().flex_1()).child(close)
-    }
-
-    fn hub_filter_tab(&self, id: &'static str, label: String, active: bool, favorites: bool, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
-        let (bg, hover) = if active {
-            ("DownloadButtonColor", "DownloadButtonHoverColor")
-        } else {
-            ("NextButtonColor", "NextButtonHoverColor")
-        };
-        let off = self.color(S, "NextButtonColor");
-        let colors = if active { self.button_colors(S, bg, hover) } else { ButtonColors { bg: off, ..self.button_colors(S, bg, hover) } };
+    fn segment(&self, p: &Palette, id: &'static str, glyph: Option<Icon>, label: String, active: bool, on: ClickHandler) -> gpui::Stateful<Div> {
+        let colors = if active { ButtonColors { hover: p.s2, ..p.button(Kind::Neutral) } } else { p.button(Kind::Ghost) };
         button(
             &self.theme,
-            ButtonSpec {
-                id: id.into(),
-                label: label.into(),
-                width: 0.0,
-                height: 26.0,
-                enabled: true,
-                colors,
-                icon: favorites.then_some((Icon::Star, 13.0)),
-            },
-            Self::click(cx, move |this, _, cx| {
+            ButtonSpec { id: id.into(), label: label.into(), height: 28.0, enabled: true, colors, icon: glyph, key: None },
+            on,
+        )
+        .rounded(px(R_SM))
+    }
+
+    /// Switches between large cards, compact list and grid.
+    fn hub_view_switch(&self, p: &Palette, cx: &Context<Self>) -> Div {
+        let views = [
+            ("hub-view-list", Icon::ViewList, HubView::List, "Large cards"),
+            ("hub-view-compact", Icon::ViewCompact, HubView::Compact, "Compact list"),
+            ("hub-view-grid", Icon::ViewGrid, HubView::Grid, "Grid"),
+        ];
+        let children = views.map(|(id, glyph, mode, tip)| {
+            let on = Self::click(cx, move |this, _, cx| {
+                this.hub_view = mode;
+                this.slot_picker = None;
+                this.hub_version.fetch_add(1, Ordering::Release);
+                cx.notify();
+            });
+            self.tip(self.segment(p, id, Some(glyph), String::new(), self.hub_view == mode, on), tip).into_any_element()
+        });
+        self.segments(p, children.into())
+    }
+
+    /// All songs or only the favorites.
+    fn hub_filter(&self, all: usize, favorites: usize, showing_favorites: bool, p: &Palette, cx: &Context<Self>) -> Div {
+        let tabs = [("hub-tab-all", format!("All {all}"), false), ("hub-tab-fav", format!("Favorites {favorites}"), true)];
+        let children = tabs.map(|(id, label, favorites)| {
+            let on = Self::click(cx, move |this, _, cx| {
                 {
                     let mut hub = this.hub.lock();
                     if hub.show_favorites == favorites {
@@ -533,151 +397,150 @@ impl RootView {
                 }
                 this.hub_reset_scroll();
                 cx.notify();
-            }),
-        )
-        .rounded_full()
+            });
+            self.segment(p, id, None, label, showing_favorites == favorites, on).into_any_element()
+        });
+        self.segments(p, children.into())
     }
 
-    pub fn hub_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.ensure_hub_loaded();
-        let text_color = self.color(S, "TextColor");
-
-        // Header: search + sort
-        let search_colors = EntryColors {
-            bg: self.color(S, "SearchBarColor"),
-            border: self.color(S, "SearchBarBorderColor"),
-            text: text_color,
-            placeholder: self.color("Settings", "TextColorDisabled"),
-        };
-        let search = self.entry(EntryId::Search, 0.0, "Search songs or artists…", true, search_colors, window, cx);
-        let search_btn = button(
-            &self.theme,
-            ButtonSpec {
-                id: "hub-search".into(),
-                label: "".into(),
-                width: ROW_H,
-                height: ROW_H,
+    /// Row of Alt+1…9 buttons for assigning the song a global hotkey slot.
+    fn slot_picker_row(&self, midi: &hub::HubMidi, current: Option<usize>, p: &Palette, cx: &Context<Self>) -> Div {
+        let mut row = div()
+            .p(px(8.))
+            .rounded(px(R))
+            .bg(p.s1)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.))
+            .child(text(&self.theme, "Alt +", 13.0, p.t2).px(px(4.)));
+        for n in 0..slots::SLOT_COUNT {
+            let active = current == Some(n);
+            let song = midi.clone();
+            let spec = ButtonSpec {
+                id: format!("hub-slot-{n}").into(),
+                label: format!("{}", n + 1).into(),
+                height: CARD_BUTTON,
                 enabled: true,
-                colors: self.button_colors(S, "SearchButtonColor", "SearchButtonHoverColor"),
-                icon: Some((Icon::Search, 16.0)),
-            },
-            Self::click(cx, |this, window, cx| {
-                let q = this.entries.get(&EntryId::Search).filter(|e| e.editing).map(|e| e.buffer.clone());
-                {
-                    let mut hub = this.hub.lock();
-                    if let Some(q) = q {
-                        hub.query = q;
+                colors: p.button(if active { Kind::Primary } else { Kind::Neutral }),
+                icon: None,
+                key: None,
+            };
+            row = row.child(button(
+                &self.theme,
+                spec,
+                Self::click(cx, move |this, _, cx| {
+                    if active {
+                        slots::clear_song(&song.key());
+                    } else {
+                        slots::assign(n, &song);
+                        console::insert(format!("Alt+{} → {}", n + 1, song.name));
+                        console::toast(format!("Alt+{} loads {}", n + 1, song.name));
                     }
-                    hub.page = 1;
-                    hub.apply();
-                }
-                window.blur();
-                this.hub_reset_scroll();
+                    this.slot_picker = None;
+                    this.hub_version.fetch_add(1, Ordering::Release);
+                    cx.notify();
+                }),
+            ));
+        }
+        let close = self.card_button(
+            "hub-slot-close".into(),
+            p.button(Kind::Ghost),
+            Icon::Close,
+            "Cancel",
+            Self::click(cx, |this, _, cx| {
+                this.slot_picker = None;
                 cx.notify();
             }),
         );
+        row.child(div().flex_1()).child(close)
+    }
+
+    /// Centered message instead of the list.
+    fn hub_message(&self, p: &Palette, title: &str, detail: &str) -> Div {
+        div()
+            .pt(px(96.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(4.))
+            .child(text(&self.theme, title.to_string(), 22.0, p.t1).font_weight(FontWeight::BOLD))
+            .child(self.hint(p, detail).items_center())
+    }
+
+    fn hub_pages(&self, p: &Palette, page: usize, total: usize, cx: &Context<Self>) -> Div {
+        let turn = |id: &'static str, label: &'static str, delta: i64, enabled: bool| {
+            self.action(p, id, Kind::Neutral, None, label, enabled, cx, move |this, _, _| {
+                {
+                    let mut hub = this.hub.lock();
+                    let total = hub.total_pages().max(1) as i64;
+                    hub.page = (hub.page as i64 + delta).clamp(1, total) as usize;
+                }
+                this.hub_reset_scroll();
+            })
+        };
+        div()
+            .pt(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(16.))
+            .child(turn("hub-prev", "Previous", -1, page > 1))
+            .child(text(&self.theme, format!("Page {page} of {total}"), 13.0, p.t2))
+            .child(turn("hub-next", "Next", 1, page < total))
+    }
+
+    pub fn hub_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        self.ensure_hub_loaded();
+        let p = self.palette(S);
+        let avail = self.content_width(window);
+
+        let search = self.entry(EntryId::Search, 0.0, "Search songs or artists", Some(Icon::Search), &p, window, cx);
         let sort_name = SortMode::NAMES[[SortMode::Newest, SortMode::Oldest, SortMode::Downloads, SortMode::Views]
             .iter()
             .position(|m| *m == self.hub.lock().sort)
             .unwrap_or(0)];
-        let sort_colors = DropdownColors {
-            bg: self.color(S, "SortOptionBackColor"),
-            hover: super::pages::shade(self.color(S, "SortOptionBackColor"), 0.05),
-            menu_bg: self.color(S, "SortOptionDropdownBackground"),
-            item_hover: self.color(S, "SortOptionDropdownItemHover"),
-            text: text_color,
-            text_disabled: text_color,
-            border: Some(self.color(S, "SortOptionBorderColor")),
-        };
-        let sort = self.dropdown(DropId::HubSort, sort_name.into(), SortMode::NAMES.iter().map(|s| s.to_string()).collect(), 124.0, true, sort_colors, cx,
-            |this, i, _, cx| {
-                {
-                    let mut hub = this.hub.lock();
-                    hub.sort = SortMode::from_name(SortMode::NAMES[i]);
-                    hub.apply();
-                }
-                this.hub_reset_scroll();
-                cx.notify();
-            });
-        let search_row = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(div().flex_1().min_w_0().child(search))
-            .child(search_btn)
-            .child(sort);
-        let mut toolbar = div()
-            .mx(px(16.))
-            .mt(px(14.))
-            .p(px(12.))
-            .rounded(px(R_CARD))
-            .bg(super::pages::shade(self.color(S, "BackgroundColor"), 0.04))
+        let sort_names = SortMode::NAMES.iter().map(|s| s.to_string()).collect();
+        let sort = self.dropdown(DropId::HubSort, DropdownOptions { width: 150.0, ..Default::default() }, sort_name.into(), sort_names, &p, cx, |this, i, _, _| {
+            {
+                let mut hub = this.hub.lock();
+                hub.sort = SortMode::from_name(SortMode::NAMES[i]);
+                hub.apply();
+            }
+            this.hub_reset_scroll();
+        });
+        let mut header = div()
+            .pl(px(8.))
+            .pr(px(12.))
+            .pt(px(8.))
+            .pb(px(12.))
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(text(&self.theme, "MIDI Hub", 20.0, text_color).font_weight(gpui::FontWeight::SEMIBOLD))
-                    .child(lines(&self.theme, "Right-click a song for more", 12.0, self.color("Settings", "TextColorDisabled"))),
-            )
-            .child(search_row);
+            .gap(px(12.))
+            .child(div().flex().items_center().gap(px(8.)).child(div().flex_1().min_w_0().child(search)).child(sort));
 
-        let mut body = div().flex().flex_col().gap(px(10.)).pb(px(10.));
-
+        let mut body = div().w_full().pl(px(8.)).pr(px(12.)).pb(px(16.)).flex().flex_col().gap(px(8.));
         let status = self.hub.lock().status.clone();
         match status {
             HubStatus::Loading => {
-                body = body.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(10.))
-                        .pt(px(150.))
-                        .child(text(&self.theme, "Loading songs…", 20.0, text_color).font_weight(gpui::FontWeight::SEMIBOLD))
-                        .child(lines(&self.theme, "Getting the list from nanomidi.net", 13.0, self.color("Settings", "TextColorDisabled"))),
-                );
+                body = body.child(self.hub_message(&p, "Loading songs", "Getting the list from nanomidi.net"));
             }
             HubStatus::Error(kind) => {
-                let retry = button(
-                    &self.theme,
-                    ButtonSpec {
-                        id: "hub-retry".into(),
-                        label: "Retry".into(),
-                        width: 118.0,
-                        height: ROW_H,
-                        enabled: true,
-                        colors: self.button_colors(S, "NextButtonColor", "NextButtonHoverColor"),
-                        icon: None,
-                    },
-                    Self::click(cx, |this, _, cx| {
-                        this.hub_requested = false;
-                        this.ensure_hub_loaded();
-                        cx.notify();
-                    }),
-                );
+                let retry = self.action(&p, "hub-retry", Kind::Primary, Some(Icon::Restart), "Try again", true, cx, |this, _, _| {
+                    this.hub_requested = false;
+                    this.ensure_hub_loaded();
+                });
+                let status_page = self.action(&p, "hub-status", Kind::Neutral, Some(Icon::External), "Server status", true, cx, |_, _, _| {
+                    net::open_url("https://status.nanomidi.net")
+                });
+                let detail = if kind == "Timeout" {
+                    "The server took too long to answer."
+                } else {
+                    "Check your internet connection. The server may also be offline."
+                };
                 body = body.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(14.))
-                        .pt(px(30.))
-                        .px(px(10.))
-                        .child(text(&self.theme, "Couldn't reach nanomidi.net", 20.0, text_color).font_weight(gpui::FontWeight::SEMIBOLD))
-                        .child(lines(
-                            &self.theme,
-                            &format!(
-                                "Error: {kind}\n\nThis may have happened for one of the\nfollowing reasons:\n\n1. You are offline.\n2. Something is blocking your connection\nto https://nanomidi.net\n3. The server is currently offline or\nencountered an issue — please try again later.\n\nIf nanoMIDI is Offline, please report it to the\ndeveloper or check server status here\nhttps://status.nanomidi.net"
-                            ),
-                            12.0,
-                            text_color,
-                        ))
-                        .child(retry),
+                    self.hub_message(&p, "Couldn't reach nanomidi.net", detail)
+                        .child(div().pt(px(16.)).flex().gap(px(8.)).child(retry).child(status_page)),
                 );
             }
             HubStatus::Ready => {
@@ -696,108 +559,46 @@ impl RootView {
                         hub.offline,
                     )
                 };
-                let mut info = String::new();
+                let mut info = Vec::new();
                 if searching {
-                    info.push_str(&format!("{matches} match{}", if matches == 1 { "" } else { "es" }));
+                    info.push(if matches == 1 { "1 match".to_string() } else { format!("{matches} matches") });
                 }
                 if offline {
-                    info.push_str(if info.is_empty() { "Offline (cached)" } else { " · Offline (cached)" });
+                    info.push("Offline, showing the saved list".to_string());
                 }
-                toolbar = toolbar.child(
+                header = header.child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex()
-                                .rounded_full()
-                                .bg(self.color(S, "NextButtonColor"))
-                                .p(px(2.))
-                                .gap(px(2.))
-                                .child(self.hub_filter_tab("hub-tab-all", format!("All {all_count}"), !showing_favs, false, cx))
-                                .child(self.hub_filter_tab("hub-tab-fav", format!("Favorites {fav_count}"), showing_favs, true, cx)),
-                        )
-                        .child(div().flex_1().min_w_0().child(lines(&self.theme, &info, 11.0, self.color("Settings", "TextColorDisabled"))))
-                        .child(self.hub_view_switch(cx)),
+                        .gap(px(12.))
+                        .child(self.hub_filter(all_count, fav_count, showing_favs, &p, cx))
+                        .child(div().flex_1().min_w_0().child(text(&self.theme, info.join(". "), 13.0, p.t2)))
+                        .child(self.hub_view_switch(&p, cx)),
                 );
                 if items.is_empty() {
-                    let msg = if showing_favs && fav_count == 0 {
-                        "No favorites yet.\nClick the star on a song to add it here."
+                    body = body.child(if showing_favs && fav_count == 0 {
+                        self.hub_message(&p, "No favorites yet", "Click the star on a song to add it here.")
                     } else {
-                        "No songs found."
-                    };
-                    body = body.child(div().flex().justify_center().pt(px(40.)).child(lines(&self.theme, msg, 14.0, text_color).items_center()));
+                        self.hub_message(&p, "No songs found", "Try another name or fewer letters.")
+                    });
+                } else {
+                    // Grid tiles split the available width evenly (min 160 px per tile).
+                    let columns = ((avail + 8.0) / 168.0).floor().max(1.0);
+                    let tile_w = ((avail - 8.0 * (columns - 1.0)) / columns).floor();
+                    let grid = self.hub_view == HubView::Grid;
+                    let mut list = div().flex().gap(px(8.)).when(grid, |d| d.flex_wrap()).when(!grid, |d| d.flex_col());
+                    for (i, midi) in items.iter().enumerate() {
+                        let image = midi.image_filename.as_ref().and_then(|n| self.hub.lock().images.get(n).cloned().flatten());
+                        list = list.child(self.hub_card(i, midi, image, if grid { tile_w } else { avail }, &p, cx));
+                    }
+                    body = body.child(list);
+                    if total > 1 {
+                        body = body.child(self.hub_pages(&p, page, total, cx));
+                    }
                 }
-                // Grid tiles split the available width evenly (min ~150 px per tile).
-                let content_w: f32 = (window.viewport_size().width - px(super::SIDEBAR_W)).into();
-                let avail = (content_w - 32.0).max(150.0);
-                let columns = ((avail + 8.0) / 158.0).floor().max(1.0);
-                let tile_w = ((avail - 8.0 * (columns - 1.0)) / columns).floor();
-                let mut list = match self.hub_view {
-                    super::HubView::Grid => div().mx(px(16.)).flex().flex_wrap().gap(px(8.)),
-                    super::HubView::List => div().mx(px(16.)).flex().flex_col().gap(px(8.)),
-                    super::HubView::Compact => div().mx(px(16.)).flex().flex_col().gap(px(4.)),
-                };
-                for (i, midi) in items.iter().enumerate() {
-                    let image = midi
-                        .image_filename
-                        .as_ref()
-                        .and_then(|n| self.hub.lock().images.get(n).cloned().flatten());
-                    let card_w = if self.hub_view == super::HubView::Grid { tile_w } else { avail };
-                    list = list.child(self.hub_card(i, midi, image, card_w, cx));
-                }
-                body = body.child(list);
-                let nav = |this: &Self, id: &'static str, label: &'static str, delta: i64, cx: &mut Context<Self>| {
-                    button(
-                        &this.theme,
-                        ButtonSpec {
-                            id: id.into(),
-                            label: label.into(),
-                            width: 118.0,
-                            height: ROW_H,
-                            enabled: true,
-                            colors: this.button_colors(S, if delta < 0 { "PreviousButtonColor" } else { "NextButtonColor" }, if delta < 0 { "PreviousButtonHoverColor" } else { "NextButtonHoverColor" }),
-                            icon: None,
-                        },
-                        Self::click(cx, move |this, _, cx| {
-                            {
-                                let mut hub = this.hub.lock();
-                                let total = hub.total_pages().max(1) as i64;
-                                let next = (hub.page as i64 + delta).clamp(1, total) as usize;
-                                if next == hub.page {
-                                    return;
-                                }
-                                hub.page = next;
-                            }
-                            this.hub_reset_scroll();
-                            cx.notify();
-                        }),
-                    )
-                };
-                body = body.child(
-                    div()
-                        .mx(px(16.))
-                        .rounded(px(R_CARD))
-                        .bg(self.color(S, "PageControlFrameBackground"))
-                        .p(px(10.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(nav(self, "hub-prev", "Previous", -1, cx))
-                        .child(lines(&self.theme, &format!("Page {page} of {total}"), 13.0, text_color))
-                        .child(nav(self, "hub-next", "Next", 1, cx)),
-                );
             }
         }
-
-        let body = div().flex().flex_col().gap(px(10.)).pb(px(16.)).child(toolbar).child(body);
-        div()
-            .id("hub-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.hub_scroll)
-            .bg(self.color(S, "BackgroundColor"))
-            .child(body)
+        let frame = scroll_frame("hub-scroll", &self.hub_scroll, p.bg, body);
+        div().size_full().flex().flex_col().child(header).child(div().flex_1().min_h_0().child(frame))
     }
 }

@@ -253,6 +253,8 @@ pub struct AppUi {
     /// Pause keyboard playback while another window than the game is focused.
     #[serde(rename = "pauseOnFocusLoss", default = "default_true")]
     pub pause_on_focus_loss: bool,
+    #[serde(rename = "sidebarCollapsed", default)]
+    pub sidebar_collapsed: bool,
 }
 
 fn default_true() -> bool {

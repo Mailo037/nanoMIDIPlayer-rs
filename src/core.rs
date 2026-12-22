@@ -10,7 +10,7 @@ use crate::config::{self, HotkeySlot};
 use crate::console;
 use crate::keys;
 use crate::live::{self, LiveInput};
-use crate::midi_file;
+use crate::midi_file::{self, NoteSpan};
 use crate::slots;
 use crate::player::{Mode, Player};
 
@@ -35,6 +35,8 @@ pub struct FileList {
     pub files: Vec<String>,
     pub current: Option<String>,
     pub length: f64,
+    /// Notes of the current song, for its picture in the player.
+    pub notes: Arc<Vec<NoteSpan>>,
 }
 
 #[derive(Default)]
@@ -112,8 +114,11 @@ impl Core {
         }
     }
 
-    fn song_length(path: &str) -> f64 {
-        midi_file::load(path).map(|s| s.length).unwrap_or(0.0)
+    /// Length and notes of a song file.
+    fn read_song(target: Target, path: &str) -> (f64, Arc<Vec<NoteSpan>>) {
+        midi_file::load(path)
+            .map(|s| (s.length, Arc::new(midi_file::note_spans(&s, target == Target::Drums))))
+            .unwrap_or_default()
     }
 
     /// Restores the dropdown list from config (+ downloaded MIDIs for the piano player).
@@ -174,10 +179,10 @@ impl Core {
                 entries.push(c.clone());
             }
         }
-        let length = current.as_deref().map(Self::song_length).unwrap_or(0.0);
+        let (length, notes) = current.as_deref().map(|c| Self::read_song(target, c)).unwrap_or_default();
         {
             let mut state = self.state.lock();
-            *Self::files(&mut state, target) = FileList { files: entries, current, length };
+            *Self::files(&mut state, target) = FileList { files: entries, current, length, notes };
         }
         self.bump();
     }
@@ -185,7 +190,6 @@ impl Core {
     /// Adds `path` to the list and makes it the current file.
     pub fn use_file(&self, target: Target, path: &Path) {
         let path = path.to_string_lossy().into_owned();
-        let length = Self::song_length(&path);
         config::get().update(|c| {
             let (list, current) = match target {
                 Target::Midi => (&mut c.midi_player.midi_list, &mut c.midi_player.current_file),
@@ -199,13 +203,11 @@ impl Core {
         });
         // Reload so songs pruned from the recent cache disappear from the dropdown.
         self.load_saved_files(target);
-        let mut state = self.state.lock();
-        Self::files(&mut state, target).length = length;
     }
 
     /// Switches to another entry of the dropdown.
     pub fn switch_file(&self, target: Target, path: String) {
-        let length = Self::song_length(&path);
+        let (length, notes) = Self::read_song(target, &path);
         config::get().update(|c| match target {
             Target::Midi => c.midi_player.current_file = path.clone(),
             Target::Drums => c.drums.current_file = path.clone(),
@@ -215,6 +217,7 @@ impl Core {
             let files = Self::files(&mut state, target);
             files.current = Some(path);
             files.length = length;
+            files.notes = notes;
         }
         self.bump();
     }
@@ -311,8 +314,9 @@ impl Core {
         }
         {
             let mut state = self.state.lock();
+            let previous = state.output.take().filter(|p| devices.contains(p));
             state.outputs = devices;
-            state.output = default;
+            state.output = previous.or(default);
         }
         self.bump();
     }
@@ -330,7 +334,12 @@ impl Core {
         self.bump();
     }
 
-    pub fn set_use_midi_output(&self, on: bool) {
+    /// Sends the notes to a MIDI device, or presses keys (`None`).
+    pub fn set_midi_output(&self, device: Option<String>) {
+        let on = device.is_some();
+        if on {
+            self.state.lock().output = device;
+        }
         config::get().update(|c| c.midi_player.use_midi_output = on);
         console::clear();
         self.refresh_outputs();

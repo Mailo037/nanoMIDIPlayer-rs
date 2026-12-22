@@ -1,11 +1,17 @@
 //! The main window: sidebar navigation + tab pages, rendered with GPUI.
 
+mod anim;
+mod base;
 mod controls;
+mod dialog;
 mod hub_page;
 mod icons;
 mod info_page;
+mod live_page;
 mod menu;
-mod pages;
+mod note_roll;
+mod palette;
+mod player_page;
 mod settings_page;
 pub mod widgets;
 
@@ -18,9 +24,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, CursorStyle, Decorations, ElementId, FocusHandle, Hsla, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ResizeEdge, ScrollHandle, SharedString, Window,
-    WindowControlArea, div, img, px,
+    App, Bounds, Context, CursorStyle, Decorations, Div, ElementId, FocusHandle, FontWeight, Hsla, Image, ImageFormat,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, ResizeEdge, ScrollHandle, SharedString, Stateful,
+    Window, WindowControlArea, div, img, px,
 };
 use parking_lot::Mutex;
 
@@ -37,15 +43,33 @@ use crate::live::PIANO;
 use crate::preview::Preview;
 use crate::theme::{self, Theme};
 use crate::update;
-use icons::icon;
+use icons::{icon, swapping_icon};
+use palette::{Kind, Palette};
 use widgets::*;
 
-/// Version of this fork (from Cargo.toml), shown in the title bar and sidebar.
-pub const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 /// This Rust fork.
 pub const FORK_REPO: &str = "https://github.com/Mailo037/nanoMIDIPlayer-rs";
 /// The original Python nanoMIDIPlayer this is forked from.
 pub const UPSTREAM_REPO: &str = "https://github.com/NotHammer043/nanoMIDIPlayer";
+
+/// Sidebar width when open and as an icon rail.
+const SIDEBAR_OPEN: f32 = 188.0;
+const SIDEBAR_RAIL: f32 = 60.0;
+/// Narrower windows always get the icon rail.
+const SIDEBAR_MIN_WINDOW: f32 = 800.0;
+const TITLEBAR_H: f32 = 44.0;
+
+/// Registers the interface font (`assets/fonts`) under the name used by the theme.
+pub fn load_fonts(cx: &App) {
+    let fonts: [&'static [u8]; 3] = [
+        include_bytes!("../../assets/fonts/Figtree-Medium.ttf"),
+        include_bytes!("../../assets/fonts/Figtree-SemiBold.ttf"),
+        include_bytes!("../../assets/fonts/Figtree-Bold.ttf"),
+    ];
+    if let Err(e) = cx.text_system().add_fonts(fonts.map(std::borrow::Cow::Borrowed).to_vec()) {
+        log::error!("Failed to load the interface font: {e}");
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HubView {
@@ -60,6 +84,8 @@ pub enum HubView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DropId {
     MidiOutput,
+    MidiFingers,
+    DrumsFingers,
     MidiFile,
     Pitch,
     Key,
@@ -70,6 +96,18 @@ pub enum DropId {
     DrumsModule,
     Theme,
     HubSort,
+}
+
+/// Look of a dropdown; the default fills the available width and shows its value.
+#[derive(Clone, Copy, Default)]
+pub struct DropdownOptions {
+    /// Fixed text on the field instead of the value.
+    pub label: Option<&'static str>,
+    /// `0.0` = fill.
+    pub width: f32,
+    /// `0.0` = as wide as the field.
+    pub menu_width: f32,
+    pub disabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -112,18 +150,26 @@ pub struct RootView {
     pub info: Arc<Mutex<Option<info_page::Doc>>>,
     pub info_version: Arc<AtomicU64>,
     pub info_scroll: ScrollHandle,
+    /// Play a song and Play drums (indexed by `Target`).
+    pub player_scroll: [ScrollHandle; 2],
+    pub live_scroll: ScrollHandle,
     pub themes: Arc<Mutex<ThemeList>>,
     pub pending_theme: Arc<Mutex<Option<Theme>>>,
-    /// Whether the "Advanced" section of the player tabs is expanded.
-    pub advanced: bool,
+    /// Current width, changes while the sidebar opens or closes.
+    pub sidebar_width: f32,
+    logo: Arc<Image>,
     /// Layout of the MIDI Hub song list.
     pub hub_view: HubView,
     pub topmost_applied: Option<bool>,
-    /// Open right-click menu.
-    pub context_menu: Option<menu::ContextMenu>,
-    /// Sub-page of the Settings tab.
-    /// `None` = the category overview.
-    pub settings_section: Option<SettingsSection>,
+    /// Has the keyboard focus whenever no text field has it, for the shortcuts of the window.
+    focus: FocusHandle,
+    /// Right-click menu; kept until it has faded out.
+    context_menu: Option<menu::ContextMenu>,
+    menu_open: bool,
+    /// "Are you sure?" dialog; kept until it has faded out.
+    question: Option<dialog::Question>,
+    question_open: bool,
+    pub settings_section: SettingsSection,
     last_signature: u64,
 }
 
@@ -171,13 +217,20 @@ impl RootView {
             info: Arc::new(Mutex::new(None)),
             info_version: Arc::new(AtomicU64::new(0)),
             info_scroll: ScrollHandle::new(),
+            player_scroll: [ScrollHandle::new(), ScrollHandle::new()],
+            live_scroll: ScrollHandle::new(),
             themes,
             pending_theme: Arc::new(Mutex::new(None)),
-            advanced: false,
+            sidebar_width: SIDEBAR_OPEN,
+            logo: Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../../assets/logo.png").to_vec())),
             hub_view: HubView::List,
             topmost_applied: None,
+            focus: cx.focus_handle(),
             context_menu: None,
-            settings_section: None,
+            menu_open: false,
+            question: None,
+            question_open: false,
+            settings_section: SettingsSection::General,
             last_signature: 0,
         };
         view.core.set_tab(Tab::Midi);
@@ -194,12 +247,13 @@ impl RootView {
             self.theme = Rc::new(theme);
             self.last_signature = 0;
         }
-        let pos_secs = |p: &crate::player::Player| if p.is_running() { p.position().0 as u64 } else { 0 };
+        // The playhead moves in steps of a quarter second.
+        let playhead = |p: &crate::player::Player| if p.is_running() { (p.position().0 * 4.0) as u64 } else { 0 };
         let mut sig = self.core.version();
         sig = sig.wrapping_mul(31).wrapping_add(console::version());
         sig = sig.wrapping_mul(31).wrapping_add(PIANO.version());
-        sig = sig.wrapping_mul(31).wrapping_add(pos_secs(&self.core.piano));
-        sig = sig.wrapping_mul(31).wrapping_add(pos_secs(&self.core.drums));
+        sig = sig.wrapping_mul(31).wrapping_add(playhead(&self.core.piano));
+        sig = sig.wrapping_mul(31).wrapping_add(playhead(&self.core.drums));
         sig = sig.wrapping_mul(31).wrapping_add(self.hub_version.load(Ordering::Acquire));
         sig = sig.wrapping_mul(31).wrapping_add(self.info_version.load(Ordering::Acquire));
         sig = sig.wrapping_mul(31).wrapping_add(config::get().generation());
@@ -207,6 +261,7 @@ impl RootView {
         sig = sig.wrapping_mul(31).wrapping_add(update::version());
         let _ = console::current_toast(); // expires old toasts
         sig = sig.wrapping_mul(31).wrapping_add(console::toast_version());
+        sig = sig.wrapping_mul(31).wrapping_add((console::toast_opacity() * 16.0) as u64);
         if sig != self.last_signature {
             self.last_signature = sig;
             cx.notify();
@@ -235,91 +290,57 @@ impl RootView {
     }
 
     pub fn tooltips(&self) -> bool {
-        config::get().read().app_ui.tooltip
+        let menu_open = self.menu_open || self.open_drop.is_some() || self.question_open;
+        config::get().read().app_ui.tooltip && !menu_open
     }
 
     pub fn color(&self, section: &str, key: &str) -> Hsla {
         self.theme.color(section, key)
     }
 
-    pub fn switch_colors(&self, section: &str) -> SwitchColors {
-        // "Off" is neutral instead of the themes' red, which read as an error.
-        let base = self.color(section, "BackgroundColor");
-        SwitchColors {
-            on: self.color(section, "SwitchEnabled"),
-            off: pages::shade(base, 0.2),
-            knob: gpui::white(),
-            knob_off: pages::shade(base, 0.58),
-            text: self.color(section, "TextColor"),
-            text_disabled: self.color(section, "TextColorDisabled"),
-        }
-    }
-
-    pub fn button_colors(&self, section: &str, bg: &str, hover: &str) -> ButtonColors {
-        ButtonColors {
-            bg: self.color(section, bg),
-            hover: self.color(section, hover),
-            text: self.color(section, "TextColor"),
-            text_disabled: self.color(section, "TextColorDisabled"),
-        }
-    }
-
-    pub fn slider_colors(&self, section: &str, prefix: &str) -> SliderColors {
-        SliderColors {
-            track: self.color(section, &format!("{prefix}BackColor")),
-            // Filled part and knob use the text colors so they stay visible on any theme.
-            fill: self.color(section, "TextColorDisabled"),
-            knob: self.color(section, "TextColor"),
-        }
-    }
-
-    pub fn dropdown_colors(&self, section: &str) -> DropdownColors {
-        DropdownColors {
-            bg: self.color(section, "OptionBackColor"),
-            hover: self.color(section, "OptionDropdownButtonColor"),
-            menu_bg: self.color(section, "OptionDropdownBackground"),
-            item_hover: self.color(section, "OptionDropdownButtonHoverColor"),
-            text: self.color(section, "TextColor"),
-            text_disabled: self.color(section, "TextColorDisabled"),
-            border: None,
-        }
-    }
-
-    pub fn label(&self, s: &str, section: &str) -> gpui::Div {
-        lines(&self.theme, s, 13.0, self.color(section, "TextColor"))
-    }
-
-    /// Generic option menu bound to a [`DropId`].
+    /// Dropdown bound to a [`DropId`].
+    #[allow(clippy::too_many_arguments)]
     pub fn dropdown(
         &self,
         id: DropId,
+        options: DropdownOptions,
         value: String,
         items: Vec<String>,
-        width: f32,
-        enabled: bool,
-        colors: DropdownColors,
-        cx: &mut Context<Self>,
+        p: &Palette,
+        cx: &Context<Self>,
         on_select: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
-    ) -> gpui::Div {
+    ) -> Div {
         let toggle = Self::handler(cx, move |this, _: (), _, cx| {
+            this.close_menu();
             this.open_drop = if this.open_drop == Some(id) { None } else { Some(id) };
+            if this.open_drop == Some(DropId::MidiOutput) {
+                // Shows devices that were plugged in after the start.
+                let core = this.core.clone();
+                std::thread::spawn(move || core.refresh_outputs());
+            }
             cx.notify();
         });
         let close = Self::handler(cx, |this, _: (), _, cx| {
             this.open_drop = None;
             cx.notify();
         });
-        let select = Self::handler(cx, on_select);
+        let select = Self::handler(cx, move |this, i: usize, window, cx| {
+            on_select(this, i, window, cx);
+            this.core.bump();
+            cx.notify();
+        });
         dropdown(
             &self.theme,
             DropdownSpec {
                 id: SharedString::from(format!("{id:?}")),
                 value,
-                width,
-                enabled,
+                label: options.label,
+                width: options.width,
+                menu_width: options.menu_width,
+                enabled: !options.disabled,
                 open: self.open_drop == Some(id),
                 items,
-                colors,
+                colors: p.dropdown(),
             },
             move |window, cx| toggle((), window, cx),
             Rc::new(move |window, cx| close((), window, cx)),
@@ -328,9 +349,12 @@ impl RootView {
     }
 
     /// Slider bound to a [`Control`].
-    pub fn control_slider(&self, control: Control, width: f32, enabled: bool, colors: SliderColors, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    pub fn control_slider(&self, control: Control, width: f32, p: &Palette, cx: &Context<Self>) -> Stateful<Div> {
         let bounds_map = self.slider_bounds.clone();
-        let on_down = Self::handler(cx, move |this, ev: MouseDownEvent, _, cx| {
+        let on_down = Self::handler(cx, move |this, ev: MouseDownEvent, window, cx| {
+            window.blur();
+            this.open_drop = None;
+            this.close_menu();
             this.drag = Some(control);
             this.drag_to(ev.position.x);
             cx.notify();
@@ -339,8 +363,7 @@ impl RootView {
             ElementId::Name(format!("slider-{control:?}").into()),
             control.fraction(&self.core),
             width,
-            enabled,
-            colors,
+            p.slider(),
             move |b| {
                 bounds_map.borrow_mut().insert(control, b);
             },
@@ -348,10 +371,27 @@ impl RootView {
         )
     }
 
+    /// Slider + value box + reset button, for a settings row.
+    pub fn value_control(&mut self, control: Control, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let slider = self.control_slider(control, 120.0, p, cx);
+        let entry = self.entry(EntryId::Control(control), 58.0, "", None, p, window, cx);
+        let reset = self.action(p, format!("reset-{control:?}"), Kind::Ghost, Some(Icon::Restart), "", true, cx, move |this, _, _| control.reset(&this.core));
+        div().flex().items_center().gap(px(8.)).child(slider).child(entry).child(self.tip(reset, "Back to the default"))
+    }
+
+    /// The two ways of pressing keys on Windows.
+    pub fn module_select(&self, id: DropId, value: String, p: &Palette, cx: &Context<Self>, set: fn(&mut config::Config, String)) -> Div {
+        let modules = vec!["pynput".to_string(), "keyboard".to_string()];
+        self.dropdown(id, DropdownOptions { width: 140.0, ..Default::default() }, value, modules.clone(), p, cx, move |_, i, _, _| {
+            let m = modules[i].clone();
+            config::get().update(|c| set(c, m));
+        })
+    }
+
     fn drag_to(&mut self, x: Pixels) {
         let Some(control) = self.drag else { return };
         let Some(bounds) = self.slider_bounds.borrow().get(&control).copied() else { return };
-        let knob = px(16.);
+        let knob = px(SLIDER_KNOB);
         let usable = (bounds.size.width - knob).max(px(1.));
         let frac = ((x - bounds.origin.x - knob / 2.0) / usable) as f32;
         control.set_from_fraction(&self.core, frac);
@@ -376,18 +416,19 @@ impl RootView {
     }
 
     /// Text entry bound to a [`Control`] or the hub search field.
+    #[allow(clippy::too_many_arguments)]
     pub fn entry(
         &mut self,
         id: EntryId,
         width: f32,
         placeholder: &str,
-        enabled: bool,
-        colors: EntryColors,
+        glyph: Option<Icon>,
+        p: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> Stateful<Div> {
         let current = match id {
-            EntryId::Control(c) => c.format(c.get(&self.core)),
+            EntryId::Control(c) => format!("{}{}", c.format(c.get(&self.core)), c.unit()),
             EntryId::Search => self.hub.lock().query.clone(),
         };
         let state = self.entries.entry(id).or_insert_with(|| EntryState {
@@ -405,7 +446,7 @@ impl RootView {
             }
         }
         let state = self.entries.get(&id).expect("entry exists");
-        let shown = if state.editing { state.buffer.clone() } else { current.clone() };
+        let shown = if state.editing { state.buffer.clone() } else { current };
         let focus = state.focus.clone();
 
         let on_down = Self::handler(cx, move |this, _: (), window, cx| {
@@ -420,25 +461,30 @@ impl RootView {
                 window.focus(&st.focus);
             }
             this.open_drop = None;
+            this.close_menu();
             cx.notify();
         });
         let on_key = Self::handler(cx, move |this, ev: KeyDownEvent, window, cx| {
             this.entry_key(id, &ev, window, cx);
         });
-        let mut el = widgets::entry(&self.theme, ElementId::Name(format!("entry-{id:?}").into()), &shown, placeholder, focused, enabled, width, colors);
-        if enabled {
-            el = el
-                .track_focus(&focus)
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_down((), window, cx)
-                })
-                .on_key_down(move |ev, window, cx| {
-                    cx.stop_propagation();
-                    on_key(ev.clone(), window, cx)
-                });
-        }
-        el
+        let spec = EntrySpec {
+            id: ElementId::Name(format!("entry-{id:?}").into()),
+            value: &shown,
+            placeholder,
+            icon: glyph,
+            focused,
+            width,
+        };
+        widgets::entry(&self.theme, spec, p)
+            .track_focus(&focus)
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_down((), window, cx)
+            })
+            .on_key_down(move |ev, window, cx| {
+                cx.stop_propagation();
+                on_key(ev.clone(), window, cx)
+            })
     }
 
     fn entry_key(&mut self, id: EntryId, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -503,37 +549,31 @@ impl RootView {
         cx.notify();
     }
 
-    /// Hotkey selector button (shows "..." while waiting for a key).
-    pub fn hotkey_button(&self, slot: HotkeySlot, section: &str, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    /// Shows a hotkey and records a new one when clicked. Fills the available width.
+    pub fn hotkey_button(&self, p: &Palette, slot: HotkeySlot, name: &'static str, section: &str, cx: &Context<Self>) -> Stateful<Div> {
         let capturing = self.core.state.lock().capturing;
         let label = if capturing == Some(slot) {
             "Press a key".to_string()
         } else {
             config::get().read().hotkeys.get(slot).to_uppercase()
         };
-        let tooltip = match slot {
-            HotkeySlot::Play => "Start Playback Hotkey",
-            HotkeySlot::Pause => "Pause Playback Hotkey",
-            HotkeySlot::Stop => "Stop Playback Hotkey",
-            HotkeySlot::SpeedUp => "Speed-up Playback Hotkey",
-            HotkeySlot::SlowDown => "Slow-down Playback Hotkey",
-        };
-        let el = button(
+        button(
             &self.theme,
             ButtonSpec {
-                id: ElementId::Name(format!("hk-{section}-{slot:?}").into()),
+                id: format!("hk-{section}-{slot:?}").into(),
                 label: label.into(),
-                width: if capturing == Some(slot) { 96.0 } else { 64.0 },
                 height: ROW_H,
                 enabled: capturing.is_none() || capturing == Some(slot),
-                colors: self.button_colors(section, "HotkeySelectorColor", "HotkeySelectorHoverColor"),
+                colors: p.button(if capturing == Some(slot) { Kind::Primary } else { Kind::Neutral }),
                 icon: None,
+                key: None,
             },
             Self::click(cx, move |this, _, cx| {
                 this.core.begin_capture(slot);
                 cx.notify();
             }),
         )
+        .w_full()
         .on_mouse_down(
             MouseButton::Right,
             Self::menu_trigger(cx, move |_| {
@@ -541,8 +581,8 @@ impl RootView {
                 let current = config::get().read().hotkeys.get(slot).to_string();
                 let is_default = current.eq_ignore_ascii_case(&default);
                 vec![
-                    MenuItem::title(tooltip.trim_end_matches(" Hotkey")),
-                    MenuItem::new(Icon::Keycap, "Change key…", move |this, _, cx| {
+                    MenuItem::title(name),
+                    MenuItem::new(Icon::Keycap, "Change key", move |this, _, cx| {
                         this.core.begin_capture(slot);
                         cx.notify();
                     }),
@@ -561,53 +601,14 @@ impl RootView {
                     .enabled(!is_default),
                 ]
             }),
-        );
-        with_tooltip(el, self.tooltips(), tooltip, &self.theme)
-    }
-
-    pub fn reset_button(&self, id: &str, section: &str, enabled: bool, tooltip: &'static str, on: ClickHandler) -> gpui::Stateful<gpui::Div> {
-        let el = button(
-            &self.theme,
-            ButtonSpec {
-                id: ElementId::Name(id.to_string().into()),
-                label: "".into(),
-                width: ROW_H,
-                height: ROW_H,
-                enabled,
-                colors: self.button_colors(section, "ButtonColor", "ButtonHoverColor"),
-                icon: Some((Icon::Restart, 15.0)),
-            },
-            on,
-        );
-        with_tooltip(el, self.tooltips(), tooltip, &self.theme)
-    }
-
-    /// The black console box. `max` is the per-tab message limit of the original.
-    pub fn console_box(&self, section: &str, w: f32, h: f32, max: usize) -> gpui::Div {
-        let mut d = div()
-            .w(px(w))
-            .h(px(h))
-            .overflow_hidden()
-            .bg(self.color(section, "ConsoleBackground"))
-            .flex()
-            .flex_col();
-        let color = self.color("MidiPlayer", "TextColor");
-        for msg in console::lines(max) {
-            // The log keeps the theme's monospace font.
-            d = d.child(
-                lines(&self.theme, &msg, 12.0, color)
-                    .font_family(self.theme.font.clone())
-                    .font_weight(gpui::FontWeight::NORMAL)
-                    .line_height(px(15.)),
-            );
-        }
-        d
+        )
     }
 
     // ------------------------------------------------------------- navigation
 
     pub fn show_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
-        self.context_menu = None;
+        self.close_menu();
+        cx.notify();
         if self.tab == tab {
             return;
         }
@@ -619,20 +620,21 @@ impl RootView {
         } else {
             self.preview.stop();
         }
-        cx.notify();
     }
 
-    /// Opens a Settings sub-page directly.
+    /// Opens one category of the settings.
     pub fn show_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
-        self.settings_section = Some(section);
-        self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        if self.settings_section != section {
+            self.settings_section = section;
+            self.open_drop = None;
+            self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        }
         self.show_tab(Tab::Settings, cx);
-        cx.notify();
     }
 
-    /// Accent color of the theme (the green of the Play button in the default theme).
-    pub fn accent(&self) -> Hsla {
-        self.color("MidiPlayer", "PlayColor")
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        config::get().update(|c| c.app_ui.sidebar_collapsed = !c.app_ui.sidebar_collapsed);
+        cx.notify();
     }
 
     pub fn copy_text(&self, text: String, what: &str, cx: &mut Context<Self>) {
@@ -640,214 +642,157 @@ impl RootView {
         console::toast(format!("{what} copied"));
     }
 
-    /// Small colored dot next to a sidebar entry (playing / paused / listening / update).
-    fn nav_badge(&self, tab: Tab) -> Option<Hsla> {
-        let player_dot = |p: &crate::player::Player, section: &str| {
-            p.is_running().then(|| self.color(section, if p.is_paused() { "PausedColor" } else { "PlayingColor" }))
-        };
+    /// Dot next to a sidebar entry (playing / paused / listening / update).
+    fn nav_dot(&self, tab: Tab, p: &Palette) -> Option<Hsla> {
+        let player_dot = |player: &crate::player::Player| player.is_running().then_some(if player.is_paused() { p.t2 } else { p.accent_soft });
         match tab {
-            Tab::Midi => player_dot(&self.core.piano, "MidiPlayer"),
-            Tab::Drums => player_dot(&self.core.drums, "DrumsMacro"),
-            Tab::ToQwerty => self.core.live.is_running().then(|| self.accent()),
-            Tab::Settings => matches!(update::state().status, update::Status::Available | update::Status::Installed).then(|| self.accent()),
+            Tab::Midi => player_dot(&self.core.piano),
+            Tab::Drums => player_dot(&self.core.drums),
+            Tab::ToQwerty => self.core.live.is_running().then_some(p.accent_soft),
+            Tab::Settings => matches!(update::state().status, update::Status::Available | update::Status::Installed).then_some(p.accent_soft),
             _ => None,
         }
     }
 
-    fn nav_button(&self, id: &'static str, label: &str, glyph: Icon, tab: Tab, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let selected = self.tab == tab;
-        let text = self.color("Navigation", "TextColor");
-        let color = if selected { text } else { Hsla { a: text.a * 0.68, ..text } };
-        let bg = if selected {
-            pages::shade(self.color("Navigation", "TabButtonSelectedColor"), 0.04)
-        } else {
-            self.color("Navigation", "TabButtonColor")
-        };
-        let hover = self.color("Navigation", "TabButtonHoverColor");
-        let mut el = div()
+    /// One sidebar row. `open` goes from 0 (icon rail) to 1; the icon never moves.
+    #[allow(clippy::too_many_arguments)]
+    fn nav_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        glyph: Icon,
+        selected: bool,
+        dot_color: Option<Hsla>,
+        open: f32,
+        p: &Palette,
+        on: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let color = if selected { p.t1 } else { p.t2 };
+        let hover = if selected { p.s2 } else { p.s1 };
+        // Labels are gone before the rail is narrow, so they are never cut off.
+        let label_opacity = ((open - 0.45) / 0.55).clamp(0.0, 1.0);
+        let row_w = self.sidebar_width - 16.0;
+        let el = div()
             .id(id)
-            .h(px(36.))
-            .px(px(10.))
-            .rounded(px(R_CONTROL))
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .bg(bg)
+            .relative()
+            .h(px(40.))
+            .w_full()
+            .flex_shrink_0()
+            .rounded(px(R))
+            .overflow_hidden()
             .cursor_pointer()
+            .when(selected, |d| d.bg(p.s2))
             .hover(move |s| s.bg(hover))
-            .child(icon(glyph, 16.0, color))
-            .child(div().flex_1().min_w_0().child(text_label(&self.theme, label, 13.0, color).whitespace_nowrap()))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                // The sidebar entry always opens the settings overview.
-                if tab == Tab::Settings && this.settings_section.take().is_some() {
-                    this.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
-                    cx.notify();
-                }
-                this.show_tab(tab, cx)
-            }));
-        if let Some(dot) = self.nav_badge(tab) {
-            el = el.child(div().w(px(8.)).h(px(8.)).rounded_full().bg(dot).flex_shrink_0());
-        }
-        el
+            .child(swapping_icon(id, glyph, 18.0, color).absolute().left(px(13.)).top(px(11.)))
+            .when(label_opacity > 0.0, |d| {
+                d.child(
+                    text(&self.theme, label, 13.0, color)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_nowrap()
+                        .absolute()
+                        .left(px(43.))
+                        .top(px(11.))
+                        .opacity(label_opacity),
+                )
+            })
+            .when_some(dot_color, |d, c| {
+                // On the icon in the rail, at the right edge when open.
+                let x = 27.0 + (row_w - 20.0 - 27.0) * open;
+                d.child(dot(c).absolute().left(px(x)).top(px(8.0 + 8.0 * open)))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| on(this, cx)));
+        // The rail has no labels, so its tooltips are always on.
+        tooltip_at(el, open < 0.5, label, &self.theme, 40.0, 0.0)
     }
 
-    fn sidebar(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let t = &self.theme;
-        let custom_wm = self.color("Navigation", "CustomWatermarkColor");
-        let dim = self.color("MidiPlayer", "TextColorDisabled");
-        let caption = |s: &str| div().px(px(10.)).pt(px(12.)).pb(px(4.)).child(text_label(t, s, 12.0, dim));
+    fn sidebar(&self, open: f32, narrow: bool, cx: &Context<Self>) -> Div {
+        let p = self.navigation_palette();
+        let tab_row = |id: &'static str, label: &'static str, glyph: Icon, tab: Tab| {
+            self.nav_row(id, label, glyph, self.tab == tab, self.nav_dot(tab, &p), open, &p, move |this, cx| this.show_tab(tab, cx), cx)
+        };
         let mut bar = div()
-            .w(px(SIDEBAR_W))
+            .w(px(self.sidebar_width))
             .h_full()
             .flex_shrink_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .gap(px(4.))
             .px(px(8.))
-            .pb(px(8.))
-            .bg(self.color("Navigation", "BackColor"));
-        if let Some(banner) = t.icons.banner.clone() {
-            bar = bar.child(div().h(px(48.)).px(px(10.)).flex().items_center().child(img(banner).w(px(86.)).h(px(26.))));
-        }
-        bar = bar
-            .child(caption("Play"))
-            .child(self.nav_button("nav-midi", "Play a song", Icon::Music, Tab::Midi, cx))
-            .child(self.nav_button("nav-drums", "Play drums", Icon::Drum, Tab::Drums, cx))
-            .child(self.nav_button("nav-qwerty", "Live keyboard", Icon::Keyboard, Tab::ToQwerty, cx))
-            .child(caption("Get songs"))
-            .child(self.nav_button("nav-hub", "MIDI Hub", Icon::Search, Tab::Hub, cx))
+            .pt(px(8.))
+            .pb(px(12.))
+            .bg(p.bg)
+            .child(tab_row("nav-midi", "Play a song", Icon::Music, Tab::Midi))
+            .child(tab_row("nav-drums", "Play drums", Icon::Drum, Tab::Drums))
+            .child(tab_row("nav-qwerty", "Live keyboard", Icon::Keyboard, Tab::ToQwerty))
+            .child(tab_row("nav-hub", "MIDI Hub", Icon::Search, Tab::Hub))
             .child(div().flex_1());
-        for line in [&t.watermark_ln1, &t.watermark_ln2] {
-            if !line.is_empty() {
-                bar = bar.child(div().flex().justify_center().child(lines(t, line, 12.0, custom_wm)));
+        // Credits a theme author can put into a theme file.
+        let credit = self.color("Navigation", "CustomWatermarkColor");
+        for line in [&self.theme.watermark_ln1, &self.theme.watermark_ln2] {
+            if !line.is_empty() && open > 0.5 {
+                bar = bar.child(div().px(px(13.)).opacity(open * 2.0 - 1.0).child(text(&self.theme, ellipsize(line, 12.0, 146.0), 12.0, credit).whitespace_nowrap()));
             }
         }
         bar = bar
-            .child(self.nav_button("nav-settings", "Settings", Icon::Settings, Tab::Settings, cx))
-            .child(self.nav_button("nav-info", "Help & about", Icon::Help, Tab::Info, cx));
-        // Version + update hint at the bottom.
-        let (status, latest) = {
-            let st = update::state();
-            (st.status.clone(), st.latest.as_ref().map(|r| r.version.clone()))
-        };
-        let (line2, color) = match status {
-            update::Status::Available => (format!("{} available", latest.unwrap_or_default()), self.accent()),
-            update::Status::Downloading(_) => ("Updating…".to_string(), self.accent()),
-            update::Status::Installed => ("Restart to update".to_string(), self.accent()),
-            _ => ("Up to date".to_string(), dim),
-        };
-        let show_line2 = matches!(
-            status,
-            update::Status::Available | update::Status::Downloading(_) | update::Status::Installed | update::Status::UpToDate
-        );
-        let hover = self.color("Navigation", "TabButtonHoverColor");
-        bar.child(
-            div()
-                .id("nav-version")
-                .mt(px(4.))
-                .px(px(10.))
-                .py(px(6.))
-                .rounded(px(R_CONTROL))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .flex()
-                .flex_col()
-                .gap(px(1.))
-                .child(text_label(t, &format!("nanoMIDIPlayer {APP_VERSION}"), 11.0, dim))
-                .when(show_line2, |d| d.child(text_label(t, &line2, 11.0, color)))
-                .on_click(cx.listener(|this, _, _, cx| this.show_settings(SettingsSection::Updates, cx))),
-        )
+            .child(tab_row("nav-settings", "Settings", Icon::Settings, Tab::Settings))
+            .child(tab_row("nav-info", "Help", Icon::Help, Tab::Info));
+        if narrow {
+            return bar;
+        }
+        let (label, glyph) = if config::get().read().app_ui.sidebar_collapsed { ("Expand", Icon::ChevronRight) } else { ("Collapse", Icon::ChevronLeft) };
+        bar.child(self.nav_row("nav-collapse", label, glyph, false, None, open, &p, |this, cx| this.toggle_sidebar(cx), cx))
+    }
+
+    /// Player colors on the theme's navigation background.
+    fn navigation_palette(&self) -> Palette {
+        let c = |key: &str| self.color("Navigation", key);
+        Palette { bg: c("BackColor"), s1: c("TabButtonHoverColor"), s2: c("TabButtonSelectedColor"), t1: c("TextColor"), ..self.palette("MidiPlayer") }
     }
 
     /// Bar above the page while an update is available, downloading or installed.
-    fn update_banner(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+    fn update_banner(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
         let (status, latest, dismissed) = {
             let st = update::state();
             (st.status.clone(), st.latest.clone(), st.dismissed)
         };
-        if dismissed || (self.tab == Tab::Settings && self.settings_section == Some(SettingsSection::Updates)) {
+        if dismissed || (self.tab == Tab::Settings && self.settings_section == SettingsSection::Updates) {
             return None;
         }
         let version = latest.as_ref().map(|r| r.version.clone()).unwrap_or_default();
-        let s = "MidiPlayer";
-        let text_c = self.color(s, "TextColor");
-        let dim = self.color(s, "TextColorDisabled");
-        let small = |id: &'static str, label: &str, primary: bool, cx: &mut Context<Self>, f: fn(&mut Self, &mut Context<Self>)| {
-            button(
-                &self.theme,
-                ButtonSpec {
-                    id: id.into(),
-                    label: label.to_string().into(),
-                    width: 0.0,
-                    height: 28.0,
-                    enabled: true,
-                    colors: if primary {
-                        self.button_colors(s, "PlayColor", "PlayColorHover")
-                    } else {
-                        self.button_colors(s, "ButtonColor", "ButtonHoverColor")
-                    },
-                    icon: None,
-                },
-                Self::click(cx, move |this, _, cx| f(this, cx)),
-            )
-            .rounded_full()
-            .into_any_element()
-        };
-        let (message, actions): (String, Vec<gpui::AnyElement>) = match status {
-            update::Status::Available => (
-                format!("Update {version} available"),
-                vec![
-                    small("upd-now", "Update now", true, cx, |_, _| update::install()),
-                    small("upd-details", "Details", false, cx, |this, cx| this.show_settings(SettingsSection::Updates, cx)),
-                ],
-            ),
-            update::Status::Downloading(p) => (
-                match p {
-                    Some(p) => format!("Downloading {version}… {}%", (p * 100.0).round() as u32),
-                    None => format!("Downloading {version}…"),
-                },
-                Vec::new(),
-            ),
-            update::Status::Installed => (
-                format!("{version} is installed"),
-                vec![small("upd-restart", "Restart now", true, cx, |this, cx| this.restart_app(cx))],
-            ),
+        let mut actions = Vec::new();
+        let message = match status {
+            update::Status::Available => {
+                actions.push(self.action(p, "upd-details", Kind::Neutral, None, "What's new", true, cx, |this, _, cx| this.show_settings(SettingsSection::Updates, cx)));
+                actions.push(self.action(p, "upd-now", Kind::Primary, None, "Update now", true, cx, |_, _, _| update::install()));
+                format!("Update {version} is available")
+            }
+            update::Status::Downloading(Some(done)) => format!("Downloading {version}, {}%", (done * 100.0).round() as u32),
+            update::Status::Downloading(None) => format!("Downloading {version}"),
+            update::Status::Installed => {
+                actions.push(self.action(p, "upd-restart", Kind::Primary, None, "Restart now", true, cx, |this, _, cx| this.restart_app(cx)));
+                format!("{version} is installed")
+            }
             _ => return None,
         };
-        let close = div()
-            .id("upd-close")
-            .w(px(24.))
-            .h(px(24.))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(|s| s.bg(gpui::rgba(0xffffff14)))
-            .child(icon(Icon::Close, 13.0, dim))
-            .on_click(cx.listener(|_, _, _, cx| {
-                update::dismiss();
-                cx.notify();
-            }));
-        let mut row = div()
-            .mx(px(16.))
-            .mt(px(12.))
-            .px(px(12.))
-            .py(px(8.))
-            .rounded(px(R_CARD))
-            .bg(pages::shade(self.color(s, "BackgroundColor"), 0.05))
-            .border_1()
-            .border_color(self.accent())
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.))
-            .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(self.accent()))
-            .child(div().flex_1().min_w(px(120.)).child(text_label(&self.theme, &message, 12.0, text_c)));
-        for a in actions {
-            row = row.child(a);
-        }
-        Some(row.child(close))
+        let close = self.action(p, "upd-close", Kind::Ghost, Some(Icon::Close), "", true, cx, |_, _, _| update::dismiss());
+        Some(
+            div().pl(px(8.)).pr(px(12.)).pt(px(8.)).child(
+                div()
+                    .rounded(px(R))
+                    .bg(p.s1)
+                    .pl(px(16.))
+                    .pr(px(8.))
+                    .py(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().child(text(&self.theme, message, 13.0, p.t1).font_weight(FontWeight::SEMIBOLD)))
+                    .children(actions)
+                    .child(self.tip(close, "Not now")),
+            ),
+        )
     }
 
     /// Quits and starts the (updated) app again.
@@ -860,28 +805,19 @@ impl RootView {
         }
     }
 
-    fn toast(&self) -> Option<gpui::Div> {
+    fn toast(&self, p: &Palette) -> Option<Div> {
         let msg = console::current_toast()?;
         Some(
-            div()
-                .absolute()
-                .bottom(px(14.))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .max_w(px(380.))
-                        .px(px(14.))
-                        .py(px(8.))
-                        .rounded_full()
-                        .bg(pages::shade(self.color("Navigation", "BackColor"), 0.06))
-                        .border_1()
-                        .border_color(self.accent())
-                        .shadow_lg()
-                        .child(text_label(&self.theme, &msg, 12.0, self.color("MidiPlayer", "TextColor"))),
-                ),
+            div().absolute().bottom(px(16.)).left_0().right_0().flex().justify_center().opacity(console::toast_opacity()).child(
+                div()
+                    .max_w(px(380.))
+                    .px(px(16.))
+                    .py(px(10.))
+                    .rounded(px(R))
+                    .bg(p.menu)
+                    .shadow_lg()
+                    .child(text(&self.theme, msg, 13.0, p.t1).font_weight(FontWeight::SEMIBOLD)),
+            ),
         )
     }
 
@@ -902,8 +838,6 @@ impl RootView {
         }
     }
 }
-
-pub const SIDEBAR_W: f32 = 164.0;
 
 #[cfg(windows)]
 fn set_topmost(handle: raw_window_handle::RawWindowHandle, on: bool) {
@@ -962,29 +896,38 @@ fn set_topmost(_handle: raw_window_handle::RawWindowHandle, _on: bool) {}
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.apply_topmost(window);
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus);
+        }
+        let window_w: f32 = window.viewport_size().width.into();
+        let narrow = window_w < SIDEBAR_MIN_WINDOW;
+        let open = anim::slide("sidebar", !narrow && !config::get().read().app_ui.sidebar_collapsed, anim::SLOW);
+        self.sidebar_width = SIDEBAR_RAIL + (SIDEBAR_OPEN - SIDEBAR_RAIL) * open;
+
         let page = match self.tab {
-            Tab::Midi => self.midi_page(window, cx).into_any_element(),
-            Tab::Drums => self.drums_page(window, cx).into_any_element(),
-            Tab::Hub => self.hub_page(window, cx).into_any_element(),
-            Tab::ToQwerty => self.qwerty_page(window, cx).into_any_element(),
-            Tab::Settings => self.settings_page(window, cx).into_any_element(),
-            Tab::Info => self.info_page(window, cx).into_any_element(),
+            Tab::Midi => self.player_page(Target::Midi, window, cx),
+            Tab::Drums => self.player_page(Target::Drums, window, cx),
+            Tab::Hub => self.hub_page(window, cx),
+            Tab::ToQwerty => self.live_page(window, cx),
+            Tab::Settings => self.settings_page(window, cx),
+            Tab::Info => self.info_page(window, cx),
         };
-        let banner = self.update_banner(cx);
-        let toast = self.toast();
+        let p = self.palette(match self.tab {
+            Tab::Midi => "MidiPlayer",
+            Tab::Drums => "DrumsMacro",
+            Tab::Hub => "MIDIHub",
+            Tab::ToQwerty => "MidiToQWERTY",
+            Tab::Settings | Tab::Info => "Settings",
+        });
+        let banner = self.update_banner(&p, cx);
+        let toast = self.toast(&p);
         let menu = self.render_menu(cx);
+        let question = self.render_question(cx);
         let titlebar = self.titlebar(window);
         let resize = self.resize_handles(window);
-        let page_bg = self.color(
-            match self.tab {
-                Tab::Midi => "MidiPlayer",
-                Tab::Drums => "DrumsMacro",
-                Tab::Hub => "MIDIHub",
-                Tab::ToQwerty => "MidiToQWERTY",
-                Tab::Settings | Tab::Info => "Settings",
-            },
-            "BackgroundColor",
-        );
+        let sidebar = self.sidebar(open, narrow, cx);
+        // A new page fades in.
+        let (_, page_in) = anim::track("page", self.tab as i64, anim::FAST);
         let content = div()
             .relative()
             .flex_1()
@@ -993,10 +936,15 @@ impl Render for RootView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(page_bg)
+            // Themes may color the sidebar differently: the page then sits in it with a round corner.
+            .rounded_tl(px(R))
+            .bg(p.bg)
             .when_some(banner, |d, b| d.child(b))
-            .child(div().flex_1().min_h_0().child(page))
+            .child(div().flex_1().min_h_0().opacity(page_in).child(page))
             .when_some(toast, |d, t| d.child(t));
+        if anim::any_running() {
+            window.request_animation_frame();
+        }
         div()
             .id("root")
             .relative()
@@ -1004,7 +952,19 @@ impl Render for RootView {
             .flex()
             .flex_col()
             .font_family(self.theme.ui_font.clone())
-            .bg(self.color("MidiPlayer", "BackgroundColor"))
+            .bg(self.color("Navigation", "BackColor"))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                let key = &ev.keystroke;
+                if key.key == "b" && key.modifiers.secondary() {
+                    this.toggle_sidebar(cx);
+                } else if key.key == "escape" {
+                    this.question_open = false;
+                    this.open_drop = None;
+                    this.close_menu();
+                    cx.notify();
+                }
+            }))
             // Keys pressed in this window also count as hotkeys (and for recording one):
             // on Linux under Wayland the global hook does not see this window.
             // Text entries stop propagation, so typing never reaches this.
@@ -1058,13 +1018,12 @@ impl Render for RootView {
                 }
             }))
             .when_some(titlebar, |d, t| d.child(t))
-            .child(div().flex().flex_1().min_h_0().child(self.sidebar(cx)).child(content))
+            .child(div().flex().flex_1().min_h_0().child(sidebar).child(content))
             .when_some(menu, |d, m| d.child(m))
+            .when_some(question, |d, q| d.child(q))
             .children(resize)
     }
 }
-
-pub const TITLEBAR_H: f32 = 34.0;
 
 impl RootView {
     /// Custom title bar: app name, drag area and window buttons.
@@ -1080,10 +1039,8 @@ impl RootView {
         if linux && matches!(window.window_decorations(), Decorations::Server) {
             return None;
         }
-        let bg = self.color("Navigation", "BackColor");
-        let text = self.color("Navigation", "TextColor");
-        let dim = self.color("MidiPlayer", "TextColorDisabled");
-        let hover = self.color("Navigation", "TabButtonHoverColor");
+        let p = self.navigation_palette();
+        let hover = p.s2;
         let maximized = window.is_maximized();
 
         let control = |id: &'static str, glyph: Icon, area: WindowControlArea, close: bool| {
@@ -1097,7 +1054,7 @@ impl RootView {
                 .justify_center()
                 .hover(move |s| s.bg(hover_bg))
                 .window_control_area(area)
-                .child(icon(glyph, 14.0, text))
+                .child(icon(glyph, 15.0, p.t2))
                 .when(!cfg!(windows), |d| {
                     d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_click(move |_, window, _| match area {
                         WindowControlArea::Min => window.minimize_window(),
@@ -1108,13 +1065,18 @@ impl RootView {
                 })
         };
 
+        // A theme's own logo takes the place of the app's.
+        let logo = match self.theme.icons.banner.clone() {
+            Some(banner) => img(banner).w(px(86.)).h(px(26.)),
+            None => img(self.logo.clone()).w(px(32.)).h(px(32.)),
+        };
         let title = div()
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(12.))
             .pl(px(if mac { 78. } else { 14. }))
-            .child(text_label(&self.theme, "nanoMIDIPlayer", 12.0, text))
-            .child(text_label(&self.theme, APP_VERSION, 11.0, dim));
+            .child(logo)
+            .child(text(&self.theme, "nanoMIDIPlayer", 13.0, p.t2).font_weight(FontWeight::SEMIBOLD));
 
         let bar = div()
             .id("titlebar")
@@ -1123,7 +1085,7 @@ impl RootView {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .bg(bg)
+            .bg(p.bg)
             .child(
                 div()
                     .id("titlebar-drag")
@@ -1174,8 +1136,4 @@ impl RootView {
             zone(CursorStyle::ResizeUpLeftDownRight, ResizeEdge::BottomRight).bottom_0().right_0().w(corner).h(corner),
         ]
     }
-}
-
-fn text_label(theme: &Theme, s: &str, size: f32, color: Hsla) -> gpui::Div {
-    widgets::text(theme, s.to_string(), size, color)
 }

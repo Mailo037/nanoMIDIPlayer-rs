@@ -78,7 +78,8 @@ fn main() {
     update::on_startup();
 
     Application::new().with_assets(ui::Assets).run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(660.), px(720.)), cx);
+        ui::load_fonts(cx);
+        let bounds = Bounds::centered(None, size(px(900.), px(720.)), cx);
         let window_core = core.clone();
         let window = cx
             .open_window(
@@ -90,7 +91,7 @@ fn main() {
                         traffic_light_position: None,
                     }),
                     is_resizable: true,
-                    window_min_size: Some(size(px(600.), px(520.))),
+                    window_min_size: Some(size(px(680.), px(520.))),
                     // Linux: use the window manager's title bar where there is one; the app
                     // draws its own only when the compositor has none (GNOME on Wayland).
                     window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Server),
