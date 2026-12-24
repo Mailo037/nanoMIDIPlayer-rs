@@ -15,6 +15,7 @@ use crate::console;
 use crate::core::{Core, FileList, Tab, Target};
 use crate::midi_file::format_time;
 use crate::net;
+use crate::slots::SlotSong;
 
 const PITCHES: [(&str, i64); 5] = [("Lowest", -24), ("Low", -12), ("Middle", 0), ("High", 12), ("Highest", 24)];
 const KEYS: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
@@ -122,6 +123,12 @@ impl RootView {
         ];
         if target != Target::Drums {
             items.push(MenuItem::new(Icon::Search, "Find songs in the MIDI Hub", |this, _, cx| this.show_tab(Tab::Hub, cx)));
+        }
+        // The song hotkeys load into "Play a song".
+        if target == Target::Midi {
+            let song = has.then(|| SlotSong::from_file(&p1, &self.hub.lock()));
+            items.push(MenuItem::Separator);
+            items.extend(self.slot_items(song));
         }
         let remove_icon = if deletes { Icon::Trash } else { Icon::Close };
         items.extend([

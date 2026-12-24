@@ -41,3 +41,5 @@ Use what is in `widgets.rs` and `base.rs`: `button` / `action` (with `Kind`), `s
 
 ## Icons
 Own set in `assets/icons`: 24 px grid, 2 px stroke, round ends and corners, small parts solid. Off is an outline, on is filled (star). New icons go into the `icons!` list in `src/ui/icons.rs`; use `swapping_icon` when an icon changes with a state.
+
+The window buttons (`window-*`) are the exception: 16 px grid, 1 px stroke, always shown at 16 px, so they look like the system's own.

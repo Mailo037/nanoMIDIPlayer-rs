@@ -31,7 +31,8 @@ sudo apt install libasound2-dev libfontconfig1-dev libfreetype-dev libwayland-de
 | `src/install.rs` | installs and removes the app for the current user |
 | `src/ui/mod.rs` | window, title bar, sidebar, drawing loop |
 | `src/ui/palette.rs`, `src/ui/widgets.rs`, `src/ui/anim.rs` | design tokens, base components, transitions (see [DESIGN.md](DESIGN.md)) |
-| `src/ui/base.rs`, `src/ui/menu.rs`, `src/ui/dialog.rs` | page frame, option tiles, right-click menus, questions before deleting |
+| `src/ui/base.rs`, `src/ui/menu.rs`, `src/ui/dialog.rs` | page frame, option tiles, right-click menus, dialogs |
+| `src/slots.rs`, `src/ui/song_picker.rs` | songs on Alt+1 to 9 and the dialog that picks them |
 | `src/ui/player_page.rs`, `note_roll.rs`, `live_page.rs`, `hub_page.rs`, `settings_page.rs`, `info_page.rs` | one file per screen |
 
 ## Why it is fast
@@ -43,11 +44,11 @@ sudo apt install libasound2-dev libfontconfig1-dev libfreetype-dev libwayland-de
 - Config writes are debounced instead of happening on every slider tick.
 
 ## Platforms
-| | Key presses | Global hotkeys | Pause on focus loss | Always on top | Self-update |
-|---|---|---|---|---|---|
-| Windows | SendInput (virtual keys or scan codes) | low-level keyboard hook | yes | yes | yes |
-| Linux | XTest | keyboard devices (`/dev/input`), else X11 key state polling | yes | X11 only | yes (x64) |
-| macOS | Quartz events | event tap | yes (per app) | yes | opens the release page |
+| | Key presses | Global hotkeys | Pause on focus loss | Always on top | Hide from recordings | Self-update |
+|---|---|---|---|---|---|---|
+| Windows | SendInput (virtual keys or scan codes) | low-level keyboard hook | yes | yes | yes | yes |
+| Linux | XTest | keyboard devices (`/dev/input`), else X11 key state polling | yes | X11 only | no | yes (x64) |
+| macOS | Quartz events | event tap | yes (per app) | yes | up to macOS 14 | opens the release page |
 
 What users have to set up on Linux and macOS is in the [README](README.md#good-to-know).
 

@@ -459,6 +459,7 @@
   },
   "appUI": {
     "topmost": false,
+    "hideFromCapture": false,
     "console": true,
     "forceTheme": true,
     "tooltip": true,

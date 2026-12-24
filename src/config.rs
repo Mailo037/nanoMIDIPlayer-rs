@@ -293,6 +293,9 @@ impl HotkeySlot {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppUi {
     pub topmost: bool,
+    /// Leave the window out of streams, recordings and screenshots.
+    #[serde(rename = "hideFromCapture", default)]
+    pub hide_from_capture: bool,
     pub console: bool,
     #[serde(rename = "forceTheme")]
     pub force_theme: bool,

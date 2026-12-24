@@ -108,6 +108,31 @@ struct SearchEntry {
     rest: Vec<char>,
 }
 
+impl SearchEntry {
+    fn new(name: &str, rest: &str) -> Self {
+        Self { name: name.to_lowercase().chars().collect(), rest: rest.to_lowercase().chars().collect() }
+    }
+
+    /// How well all words of a search fit, or `None` if one of them doesn't.
+    fn score(&self, words: &[Vec<char>]) -> Option<i32> {
+        let mut total = 0;
+        for w in words {
+            // Title matches count double.
+            total += fuzzy_score(w, &self.name).map(|s| s * 2).max(fuzzy_score(w, &self.rest))?;
+        }
+        Some(total)
+    }
+}
+
+fn search_words(query: &str) -> Vec<Vec<char>> {
+    query.to_lowercase().split_whitespace().map(|t| t.chars().collect()).collect()
+}
+
+/// The hub's search for a single song: does `query` fit its name or artists?
+pub fn matches(query: &str, name: &str, artists: &str) -> bool {
+    SearchEntry::new(name, artists).score(&search_words(query)).is_some()
+}
+
 pub struct Hub {
     pub status: HubStatus,
     /// The list shown comes from the local cache because the server couldn't be reached.
@@ -148,13 +173,7 @@ impl Hub {
     pub fn set_data(&mut self, data: Vec<HubMidi>) {
         self.index = data
             .iter()
-            .map(|m| SearchEntry {
-                name: m.name.to_lowercase().chars().collect(),
-                rest: format!("{} {} {}", m.artists, m.arranger.as_deref().unwrap_or(""), m.uploader)
-                    .to_lowercase()
-                    .chars()
-                    .collect(),
-            })
+            .map(|m| SearchEntry::new(&m.name, &format!("{} {} {}", m.artists, m.arranger.as_deref().unwrap_or(""), m.uploader)))
             .collect();
         self.all = data;
         self.status = HubStatus::Ready;
@@ -181,24 +200,10 @@ impl Hub {
 
     /// Re-applies the favorites filter, fuzzy search and sort.
     pub fn apply(&mut self) {
-        let tokens: Vec<Vec<char>> = self
-            .query
-            .to_lowercase()
-            .split_whitespace()
-            .map(|t| t.chars().collect())
-            .collect();
+        let words = search_words(&self.query);
         let mut scored: Vec<(usize, i32)> = (0..self.all.len())
             .filter(|&i| !self.show_favorites || self.favorites.contains(&self.all[i].key()))
-            .filter_map(|i| {
-                let e = &self.index[i];
-                let mut total = 0;
-                for t in &tokens {
-                    // Title matches count double.
-                    let best = fuzzy_score(t, &e.name).map(|s| s * 2).max(fuzzy_score(t, &e.rest));
-                    total += best?;
-                }
-                Some((i, total))
-            })
+            .filter_map(|i| Some((i, self.index[i].score(&words)?)))
             .collect();
         let all = &self.all;
         let sort = self.sort;
@@ -212,6 +217,26 @@ impl Hub {
         scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| by_mode(a.0, b.0)));
         self.filtered = scored.into_iter().map(|(i, _)| i).collect();
         self.page = self.page.clamp(1, self.total_pages().max(1));
+    }
+
+    /// Playable songs for `query`, independent of what the hub page shows: best match
+    /// first, then favorites, then the newest.
+    pub fn search(&self, query: &str) -> Vec<&HubMidi> {
+        let words = search_words(query);
+        let mut found: Vec<(i32, bool, &HubMidi)> = self
+            .all
+            .iter()
+            .zip(&self.index)
+            .filter(|(m, _)| m.midi_filename.as_deref().is_some_and(|f| !f.is_empty()))
+            .filter_map(|(m, e)| Some((e.score(&words)?, self.favorites.contains(&m.key()), m)))
+            .collect();
+        found.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then_with(|| b.2.created.cmp(&a.2.created)));
+        found.into_iter().map(|(_, _, m)| m).collect()
+    }
+
+    /// The song that is saved under `name` when it is downloaded.
+    pub fn by_file_name(&self, name: &str) -> Option<&HubMidi> {
+        self.all.iter().find(|m| m.midi_filename.as_deref().is_some_and(|f| safe_name(f) == name))
     }
 
     fn page_range(&self, page: usize) -> &[usize] {
@@ -552,6 +577,29 @@ mod tests {
         let q: Vec<char> = q.chars().collect();
         let h: Vec<char> = hay.chars().collect();
         fuzzy_score(&q, &h)
+    }
+
+    #[test]
+    fn search_finds_playable_songs() {
+        let song = |id: &str, name: &str, file: &str, created: &str| super::HubMidi {
+            page_id: Some(id.into()),
+            name: name.into(),
+            artists: String::new(),
+            arranger: None,
+            uploader: String::new(),
+            midi_filename: Some(file.into()),
+            image_filename: None,
+            downloads: 0,
+            views: 0,
+            created: created.into(),
+        };
+        let mut hub = super::Hub::new();
+        hub.favorites = ["old".to_string()].into();
+        hub.set_data(vec![song("old", "Moonlight", "a:b.mid", "1"), song("new", "Sunrise", "c.mid", "3"), song("none", "Moon", "", "4")]);
+        let ids = |q: &str| hub.search(q).iter().map(|m| m.key()).collect::<Vec<_>>();
+        assert_eq!(ids(""), ["old", "new"]);
+        assert_eq!(ids("moon"), ["old"]);
+        assert_eq!(hub.by_file_name("a_b.mid").map(|m| m.key()).as_deref(), Some("old"));
     }
 
     #[test]

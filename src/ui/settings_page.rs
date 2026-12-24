@@ -3,13 +3,13 @@
 //! on the right. Sub-settings only appear when their switch is on.
 
 use gpui::prelude::*;
-use gpui::{Context, Div, FontWeight, ScrollHandle, SharedString, Stateful, Window, div, px};
+use gpui::{Context, Div, FontWeight, MouseButton, ScrollHandle, SharedString, Stateful, Window, div, px};
 
 use super::base::Setter;
 use super::icons::{Icon, icon};
 use super::palette::{Kind, Palette};
 use super::widgets::*;
-use super::{Control, DropId, DropdownOptions, RootView};
+use super::{CAN_HIDE_FROM_CAPTURE, Control, DropId, DropdownOptions, MenuItem, RootView};
 use crate::config::{self, Config};
 use crate::core::{Tab, Target};
 use crate::update::{self, Status};
@@ -107,6 +107,21 @@ impl RootView {
         let window = self
             .card(p)
             .child(self.switch_row(p, "a-top", "Always on top", "Keeps this window above all others", ui.topmost, cx, |c, v| c.app_ui.topmost = v))
+            .when(CAN_HIDE_FROM_CAPTURE, |d| {
+                d.child(self.switch_row(
+                    p,
+                    "a-capture",
+                    "Hide from recordings",
+                    if cfg!(target_os = "macos") {
+                        "From macOS 15 on, many recording apps show this window anyway. Make a test first"
+                    } else {
+                        "You still see this window, but streams, videos and screenshots don't"
+                    },
+                    ui.hide_from_capture,
+                    cx,
+                    |c, v| c.app_ui.hide_from_capture = v,
+                ))
+            })
             .child(self.switch_row(p, "a-tooltip", "Tooltips", "Help text when the mouse is over a button", ui.tooltip, cx, |c, v| c.app_ui.tooltip = v));
         let playback = self
             .card(p)
@@ -254,7 +269,7 @@ impl RootView {
 
     // ----------------------------------------------------------------- Hotkeys
 
-    fn hotkey_settings(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<Div> {
+    fn hotkey_settings(&self, p: &Palette, window: &Window, cx: &mut Context<Self>) -> Vec<Div> {
         let reset_all = self.row_button(p, "hk-reset-all", "Reset all", true, cx, |this, _| {
             let defaults = Config::defaults().hotkeys;
             config::get().update(|c| c.hotkeys = defaults);
@@ -263,38 +278,53 @@ impl RootView {
         });
         let playback = self.hotkey_section(p, S, cx).child(div().flex().child(reset_all));
 
-        let mut card = self.card(p).gap(px(4.));
-        for n in 0..slots::SLOT_COUNT {
-            let mut row = div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .h(px(40.))
-                .child(div().w(px(56.)).flex().child(keycap(&self.theme, &format!("Alt+{}", n + 1), p.t1)));
-            row = match slots::get(n) {
-                Some(song) => {
-                    let name = song.name.clone();
-                    let load = self.row_button(p, format!("slot-load-{n}"), "Load", true, cx, move |this, cx| {
-                        slots::activate(&this.core, n);
-                        this.show_tab(Tab::Midi, cx);
-                    });
-                    let clear = self.action(p, format!("slot-clear-{n}"), Kind::Ghost, Some(Icon::Close), "", true, cx, move |this, _, _| {
-                        slots::clear(n);
-                        console::toast(format!("Alt+{} no longer loads {name}", n + 1));
-                        this.core.bump();
-                    });
-                    row.child(div().flex_1().min_w_0().child(text(&self.theme, ellipsize(&song.name, 13.0, 220.0), 13.0, p.t1).whitespace_nowrap()))
-                        .child(load)
-                        .child(self.tip(clear, "Remove from this hotkey"))
-                }
-                None => row.child(text(&self.theme, "Empty", 13.0, p.t2)),
-            };
-            card = card.child(row);
-        }
+        // What the category list, the insets, the key and the buttons leave for the name.
+        let name_w = self.content_width(window) - NAV_W - 262.0;
+        let rows: Vec<Div> = (0..slots::SLOT_COUNT).map(|n| self.slot_row(n, name_w, p, cx)).collect();
         let slots = self
-            .section(p, "Song hotkeys", card)
-            .child(self.hint(p, "Press Alt and a number anywhere to load that song. To add one, right-click a song in the MIDI Hub."));
+            .section(p, "Song hotkeys", self.card(p).gap(px(4.)).children(rows))
+            .child(self.hint(p, "Press Alt and a number anywhere to load that song."));
         vec![playback, slots]
+    }
+
+    /// One Alt+number hotkey with its song.
+    fn slot_row(&self, n: usize, name_w: f32, p: &Palette, cx: &Context<Self>) -> Div {
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(40.))
+            .child(div().w(px(56.)).flex().child(keycap(&self.theme, &format!("Alt+{}", n + 1), p.t1)));
+        let label = |s: &str, color| {
+            div().flex_1().min_w_0().overflow_hidden().child(text(&self.theme, ellipsize(s, 13.0, name_w), 13.0, color).whitespace_nowrap())
+        };
+        let Some(song) = slots::get(n) else {
+            let add = self.action(p, format!("slot-add-{n}"), Kind::Neutral, None, "Add song", true, cx, move |this, window, cx| this.open_song_picker(n, window, cx));
+            return row.child(label("Empty", p.t2)).child(add);
+        };
+        let load = self.row_button(p, format!("slot-load-{n}"), "Load", true, cx, move |this, cx| this.load_slot(n, cx));
+        let change = self.action(p, format!("slot-change-{n}"), Kind::Ghost, Some(Icon::Search), "", true, cx, move |this, window, cx| this.open_song_picker(n, window, cx));
+        let clear = self.action(p, format!("slot-clear-{n}"), Kind::Ghost, Some(Icon::Close), "", true, cx, move |this, _, _| this.clear_slot(n));
+        row.on_mouse_down(
+            MouseButton::Right,
+            Self::menu_trigger(cx, move |_| {
+                vec![
+                    MenuItem::new(Icon::Play, "Load", move |this, _, cx| this.load_slot(n, cx)),
+                    MenuItem::new(Icon::Search, "Pick another song", move |this, window, cx| this.open_song_picker(n, window, cx)),
+                    MenuItem::Separator,
+                    MenuItem::new(Icon::Close, "Remove from this hotkey", move |this, _, _| this.clear_slot(n)),
+                ]
+            }),
+        )
+        .child(label(&song.name, p.t1))
+        .child(load)
+        .child(self.tip(change, "Pick another song"))
+        .child(self.tip(clear, "Remove from this hotkey"))
+    }
+
+    fn load_slot(&mut self, n: usize, cx: &mut Context<Self>) {
+        slots::activate(&self.core, n);
+        self.show_tab(Tab::Midi, cx);
     }
 
     // ----------------------------------------------------------------- Library
@@ -523,7 +553,7 @@ impl RootView {
         let mut parts: Vec<Div> = match self.settings_section {
             SettingsSection::General => self.general_settings(&p, cx),
             SettingsSection::Players => Target::ALL.map(|target| self.player_settings(target, &p, window, cx)).into(),
-            SettingsSection::Hotkeys => self.hotkey_settings(&p, cx),
+            SettingsSection::Hotkeys => self.hotkey_settings(&p, window, cx),
             SettingsSection::Library => self.library_settings(&p, cx),
             SettingsSection::Theme => self.theme_settings(&p, cx),
             SettingsSection::Updates => self.update_settings(&p, cx),

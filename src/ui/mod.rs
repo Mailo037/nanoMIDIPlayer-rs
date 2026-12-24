@@ -13,6 +13,7 @@ mod note_roll;
 mod palette;
 mod player_page;
 mod settings_page;
+mod song_picker;
 pub mod widgets;
 
 use std::cell::RefCell;
@@ -121,6 +122,8 @@ pub struct DropdownOptions {
 pub enum EntryId {
     Control(Control),
     Search,
+    /// Search field of the song picker.
+    SongPicker,
 }
 
 pub struct EntryState {
@@ -151,8 +154,6 @@ pub struct RootView {
     pub hub_requested: bool,
     pub hub_scroll: ScrollHandle,
     pub preview: Arc<Preview>,
-    /// Hub song whose Alt+1…9 slot picker is open (right-click on a card).
-    pub slot_picker: Option<String>,
     pub settings_scroll: ScrollHandle,
     pub info: Arc<Mutex<Option<info_page::Doc>>>,
     pub info_version: Arc<AtomicU64>,
@@ -168,6 +169,7 @@ pub struct RootView {
     /// Layout of the MIDI Hub song list.
     pub hub_view: HubView,
     pub topmost_applied: Option<bool>,
+    capture_hidden: bool,
     /// Has the keyboard focus whenever no text field has it, for the shortcuts of the window.
     focus: FocusHandle,
     /// Right-click menu; kept until it has faded out.
@@ -176,6 +178,9 @@ pub struct RootView {
     /// "Are you sure?" dialog; kept until it has faded out.
     question: Option<dialog::Question>,
     question_open: bool,
+    /// Dialog that picks the song of a hotkey; kept until it has faded out.
+    song_picker: Option<song_picker::SongPicker>,
+    song_picker_open: bool,
     pub settings_section: SettingsSection,
     /// This is a downloaded copy and the app is not installed yet.
     offer_install: bool,
@@ -221,7 +226,6 @@ impl RootView {
             hub_requested: false,
             hub_scroll: ScrollHandle::new(),
             preview: Preview::new(),
-            slot_picker: None,
             settings_scroll: ScrollHandle::new(),
             info: Arc::new(Mutex::new(None)),
             info_version: Arc::new(AtomicU64::new(0)),
@@ -234,11 +238,14 @@ impl RootView {
             logo: Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../../assets/logo.png").to_vec())),
             hub_view: HubView::List,
             topmost_applied: None,
+            capture_hidden: false,
             focus: cx.focus_handle(),
             context_menu: None,
             menu_open: false,
             question: None,
             question_open: false,
+            song_picker: None,
+            song_picker_open: false,
             settings_section: SettingsSection::General,
             offer_install: install::SUPPORTED && !install::is_installed(),
             last_signature: 0,
@@ -301,7 +308,7 @@ impl RootView {
     }
 
     pub fn tooltips(&self) -> bool {
-        let menu_open = self.menu_open || self.open_drop.is_some() || self.question_open;
+        let menu_open = self.menu_open || self.open_drop.is_some() || self.question_open || self.song_picker_open;
         config::get().read().app_ui.tooltip && !menu_open
     }
 
@@ -426,7 +433,7 @@ impl RootView {
         }
     }
 
-    /// Text entry bound to a [`Control`] or the hub search field.
+    /// Text entry bound to a [`Control`] or one of the search fields.
     #[allow(clippy::too_many_arguments)]
     pub fn entry(
         &mut self,
@@ -441,6 +448,7 @@ impl RootView {
         let current = match id {
             EntryId::Control(c) => format!("{}{}", c.format(c.get(&self.core)), c.unit()),
             EntryId::Search => self.hub.lock().query.clone(),
+            EntryId::SongPicker => self.song_picker_query(),
         };
         let state = self.entries.entry(id).or_insert_with(|| EntryState {
             focus: cx.focus_handle(),
@@ -461,12 +469,14 @@ impl RootView {
         let focus = state.focus.clone();
 
         let on_down = Self::handler(cx, move |this, _: (), window, cx| {
+            let picker_query = this.song_picker_query();
             if let Some(st) = this.entries.get_mut(&id) {
                 if !st.editing {
                     st.editing = true;
                     st.buffer = match id {
                         EntryId::Control(c) => c.format(c.get(&this.core)),
                         EntryId::Search => this.hub.lock().query.clone(),
+                        EntryId::SongPicker => picker_query,
                     };
                 }
                 window.focus(&st.focus);
@@ -499,8 +509,17 @@ impl RootView {
     }
 
     fn entry_key(&mut self, id: EntryId, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(state) = self.entries.get_mut(&id) else { return };
         let ks = &ev.keystroke;
+        if id == EntryId::SongPicker && matches!(ks.key.as_str(), "enter" | "escape" | "tab") {
+            match ks.key.as_str() {
+                "enter" => self.pick_first_song(window),
+                "escape" => self.close_song_picker(window),
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        let Some(state) = self.entries.get_mut(&id) else { return };
         let mut changed = false;
         match ks.key.as_str() {
             "backspace" => {
@@ -555,6 +574,7 @@ impl RootView {
                     self.hub_scroll.set_offset(gpui::point(px(0.), px(0.)));
                     self.hub_version.fetch_add(1, Ordering::Release);
                 }
+                EntryId::SongPicker => self.search_song_picker(buffer),
             }
         }
         cx.notify();
@@ -909,6 +929,69 @@ impl RootView {
             self.topmost_applied = Some(want);
         }
     }
+
+    /// Runs before the first frame is drawn, so the window never shows up in a recording.
+    fn apply_hide_from_capture(&mut self, window: &Window) {
+        let want = config::get().read().app_ui.hide_from_capture;
+        if !CAN_HIDE_FROM_CAPTURE || self.capture_hidden == want {
+            return;
+        }
+        use raw_window_handle::HasWindowHandle;
+        let done = HasWindowHandle::window_handle(window).is_ok_and(|handle| set_hidden_from_capture(handle.as_raw(), want));
+        if done {
+            self.capture_hidden = want;
+        } else {
+            // The switch must show what is really the case.
+            let actual = self.capture_hidden;
+            config::get().update(|c| c.app_ui.hide_from_capture = actual);
+            console::toast(if want { "Could not hide the window from recordings" } else { "Could not show the window in recordings again" });
+        }
+    }
+}
+
+/// On Linux an app cannot ask for this, only the user can in some desktops (see the README).
+pub const CAN_HIDE_FROM_CAPTURE: bool = cfg!(any(windows, target_os = "macos"));
+
+#[cfg(windows)]
+fn set_hidden_from_capture(handle: raw_window_handle::RawWindowHandle, on: bool) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let raw_window_handle::RawWindowHandle::Win32(h) = handle else { return false };
+    let hwnd = HWND(h.hwnd.get() as *mut _);
+    let set = |affinity| unsafe { SetWindowDisplayAffinity(hwnd, affinity) };
+    let result = if on {
+        // Before Windows 10 2004 the window can only be blacked out, not left out.
+        set(WDA_EXCLUDEFROMCAPTURE).or_else(|_| set(WDA_MONITOR))
+    } else {
+        set(WDA_NONE)
+    };
+    if let Err(e) = &result {
+        log::warn!("hide from recordings ({on}) failed: {e}");
+    }
+    result.is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn set_hidden_from_capture(handle: raw_window_handle::RawWindowHandle, on: bool) -> bool {
+    use objc::runtime::Object;
+    use objc::{msg_send, sel, sel_impl};
+    let raw_window_handle::RawWindowHandle::AppKit(h) = handle else { return false };
+    unsafe {
+        let view = h.ns_view.as_ptr() as *mut Object;
+        let window: *mut Object = msg_send![view, window];
+        if window.is_null() {
+            return false;
+        }
+        // NSWindowSharingNone = 0, NSWindowSharingReadOnly = 1
+        let sharing: usize = if on { 0 } else { 1 };
+        let _: () = msg_send![window, setSharingType: sharing];
+    }
+    true
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn set_hidden_from_capture(_handle: raw_window_handle::RawWindowHandle, _on: bool) -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -968,6 +1051,7 @@ fn set_topmost(_handle: raw_window_handle::RawWindowHandle, _on: bool) {}
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.apply_topmost(window);
+        self.apply_hide_from_capture(window);
         if window.focused(cx).is_none() {
             window.focus(&self.focus);
         }
@@ -997,6 +1081,7 @@ impl Render for RootView {
         let toast = self.toast(&p);
         let menu = self.render_menu(cx);
         let question = self.render_question(cx);
+        let song_picker = self.render_song_picker(window, cx);
         let titlebar = self.titlebar(window);
         let resize = self.resize_handles(window);
         let sidebar = self.sidebar(open, narrow, cx);
@@ -1027,13 +1112,15 @@ impl Render for RootView {
             .flex_col()
             .font_family(self.theme.ui_font.clone())
             .bg(self.navigation_palette().bg)
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = &ev.keystroke;
                 if key.key == "b" && key.modifiers.secondary() {
                     this.toggle_sidebar(cx);
                 } else if key.key == "escape" {
                     this.question_open = false;
+                    if this.song_picker_open {
+                        this.close_song_picker(window);
+                    }
                     this.open_drop = None;
                     this.close_menu();
                     cx.notify();
@@ -1053,7 +1140,7 @@ impl Render for RootView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    window.blur();
+                    window.focus(&this.focus);
                     let closed_menu = this.close_menu();
                     if this.open_drop.take().is_some() || closed_menu {
                         cx.notify();
@@ -1092,9 +1179,12 @@ impl Render for RootView {
                 }
             }))
             .when_some(titlebar, |d, t| d.child(t))
-            .child(div().flex().flex_1().min_h_0().child(sidebar).child(content))
+            // The focus is tracked here and not on the root: GPUI marks clicks on a focusable
+            // element as handled, and Windows then ignores them in the title bar.
+            .child(div().track_focus(&self.focus).flex().flex_1().min_h_0().child(sidebar).child(content))
             .when_some(menu, |d, m| d.child(m))
             .when_some(question, |d, q| d.child(q))
+            .when_some(song_picker, |d, s| d.child(s))
             .children(resize)
     }
 }
@@ -1128,7 +1218,8 @@ impl RootView {
                 .justify_center()
                 .hover(move |s| s.bg(hover_bg))
                 .window_control_area(area)
-                .child(icon(glyph, 15.0, p.t2))
+                // Drawn on a 16 px grid: other sizes blur the thin lines.
+                .child(icon(glyph, 16.0, p.t2))
                 .when(!cfg!(windows), |d| {
                     d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_click(move |_, window, _| match area {
                         WindowControlArea::Min => window.minimize_window(),
@@ -1175,9 +1266,9 @@ impl RootView {
             return Some(bar);
         }
         Some(
-            bar.child(control("tb-min", Icon::Minimize, WindowControlArea::Min, false))
-                .child(control("tb-max", if maximized { Icon::Restore } else { Icon::Maximize }, WindowControlArea::Max, false))
-                .child(control("tb-close", Icon::Close, WindowControlArea::Close, true)),
+            bar.child(control("tb-min", Icon::WindowMinimize, WindowControlArea::Min, false))
+                .child(control("tb-max", if maximized { Icon::WindowRestore } else { Icon::WindowMaximize }, WindowControlArea::Max, false))
+                .child(control("tb-close", Icon::WindowClose, WindowControlArea::Close, true)),
         )
     }
 

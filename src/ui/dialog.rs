@@ -1,9 +1,9 @@
-//! Asks before something is deleted.
+//! Dialogs over a darkened window, and the question before something is deleted.
 
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, FontWeight, MouseButton, SharedString, deferred, div, px};
+use gpui::{AnyElement, Context, Div, FontWeight, MouseButton, SharedString, Window, deferred, div, px};
 
 use super::RootView;
 use super::anim;
@@ -19,6 +19,32 @@ pub struct Question {
 }
 
 impl RootView {
+    /// Shows `card` in the middle of the darkened window; a click beside it calls `close`.
+    pub(super) fn modal(&self, card: Div, open: bool, opacity: f32, priority: usize, cx: &Context<Self>, close: fn(&mut Self, &mut Window)) -> AnyElement {
+        let backdrop = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::hsla(0., 0., 0., 0.5))
+            .opacity(opacity)
+            .when(open, |d| {
+                d.occlude().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        close(this, window);
+                        cx.notify();
+                    }),
+                )
+            })
+            .child(card.rounded(px(R)).shadow_lg().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()));
+        deferred(backdrop).with_priority(priority).into_any_element()
+    }
+
     /// Opens the dialog; `action` runs when the red button is clicked.
     pub fn ask(
         &mut self,
@@ -49,38 +75,14 @@ impl RootView {
         });
         let card = div()
             .w(px(360.))
-            .rounded(px(R))
             .bg(p.s1)
             .p(px(20.))
-            .shadow_lg()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(text(&self.theme, q.title, 15.0, p.t1).font_weight(FontWeight::BOLD))
             .child(paragraph(&self.theme, &q.text, 13.0, p.t2))
             .child(div().pt(px(12.)).flex().justify_end().gap(px(8.)).child(cancel).child(confirm));
-        let backdrop = div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::hsla(0., 0., 0., 0.5))
-            .opacity(opacity)
-            .when(open, |d| {
-                d.occlude().on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.question_open = false;
-                        cx.notify();
-                    }),
-                )
-            })
-            .child(card);
-        Some(deferred(backdrop).with_priority(4).into_any_element())
+        Some(self.modal(card, open, opacity, 4, cx, |this, _| this.question_open = false))
     }
 }

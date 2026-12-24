@@ -213,7 +213,7 @@ impl RootView {
         let row = div().flex_shrink_0().flex().items_center().gap(px(4.)).children(actions);
         let hotkey = |w: f32| slot.map(|n| self.card_line(&format!("Alt+{}", n + 1), 12.0, w, p.accent_soft));
 
-        let card = match self.hub_view {
+        match self.hub_view {
             HubView::List => {
                 let text_w = width - 72.0 - 40.0 - actions_w;
                 let credits = match midi.arranger.as_deref().filter(|a| !a.is_empty()) {
@@ -262,12 +262,7 @@ impl RootView {
                     .child(div().min_w_0().child(title(13.0, inner)).child(self.card_line(&midi.artists, 12.0, inner, p.t2)))
                     .child(row.justify_center())
             }
-        };
-
-        if self.slot_picker.as_deref() != Some(key.as_str()) || midi.midi_filename.as_deref().is_none_or(str::is_empty) {
-            return card;
         }
-        div().flex().flex_col().gap(px(4.)).child(card).child(self.slot_picker_row(midi, slot, p, cx))
     }
 
     /// Downloads a song and loads it into "Play a song" (optionally starting it).
@@ -303,13 +298,12 @@ impl RootView {
         let file = midi.midi_filename.clone().filter(|f| !f.is_empty());
         let has_file = file.is_some();
         let favorite = self.hub.lock().is_favorite(&key);
-        let slot = slots::slot_of(&key);
         let previewing = self.preview.state_of(&key).is_some();
         let url = midi.page_url();
         let title = if midi.artists.is_empty() { midi.name.clone() } else { format!("{} by {}", midi.name, midi.artists) };
 
         let (f1, f2, f3, f4) = (file.clone().unwrap_or_default(), file.clone().unwrap_or_default(), file.clone().unwrap_or_default(), file.clone().unwrap_or_default());
-        let (k1, k2, k3, k4) = (key.clone(), key.clone(), key.clone(), key.clone());
+        let (k1, k2) = (key.clone(), key);
         let (u1, u2) = (url.clone().unwrap_or_default(), url.clone().unwrap_or_default());
         let mut items = vec![
             MenuItem::title(ellipsize(&title, 12.0, 260.0)),
@@ -328,21 +322,8 @@ impl RootView {
                 this.hub_version.fetch_add(1, Ordering::Release);
                 cx.notify();
             }),
-            MenuItem::new(Icon::Keycap, match slot { Some(n) => format!("Change hotkey Alt+{}", n + 1), None => "Assign a hotkey (Alt+1 to 9)".into() }, move |this, _, cx| {
-                this.slot_picker = Some(k3.clone());
-                this.hub_version.fetch_add(1, Ordering::Release);
-                cx.notify();
-            })
-            .enabled(has_file),
         ];
-        if let Some(n) = slot {
-            items.push(MenuItem::new(Icon::Close, format!("Remove hotkey Alt+{}", n + 1), move |this, _, cx| {
-                slots::clear_song(&k4);
-                console::toast(format!("Alt+{} cleared", n + 1));
-                this.hub_version.fetch_add(1, Ordering::Release);
-                cx.notify();
-            }));
-        }
+        items.extend(self.slot_items(slots::SlotSong::from_hub(midi)));
         items.extend([
             MenuItem::Separator,
             MenuItem::new(Icon::External, "Open on nanomidi.net", move |_, _, _| net::open_url(&u1)).enabled(url.is_some()),
@@ -377,7 +358,6 @@ impl RootView {
         let children = views.map(|(id, glyph, mode, tip)| {
             let on = Self::click(cx, move |this, _, cx| {
                 this.hub_view = mode;
-                this.slot_picker = None;
                 this.hub_version.fetch_add(1, Ordering::Release);
                 cx.notify();
             });
@@ -406,59 +386,6 @@ impl RootView {
             self.segment(p, id, None, label, showing_favorites == favorites, on).into_any_element()
         });
         self.segments(p, children.into())
-    }
-
-    /// Row of Alt+1…9 buttons for assigning the song a global hotkey slot.
-    fn slot_picker_row(&self, midi: &hub::HubMidi, current: Option<usize>, p: &Palette, cx: &Context<Self>) -> Div {
-        let mut row = div()
-            .p(px(8.))
-            .rounded(px(R))
-            .bg(p.s1)
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(4.))
-            .child(text(&self.theme, "Alt +", 13.0, p.t2).px(px(4.)));
-        for n in 0..slots::SLOT_COUNT {
-            let active = current == Some(n);
-            let song = midi.clone();
-            let spec = ButtonSpec {
-                id: format!("hub-slot-{n}").into(),
-                label: format!("{}", n + 1).into(),
-                height: CARD_BUTTON,
-                enabled: true,
-                colors: p.button(if active { Kind::Primary } else { Kind::Neutral }),
-                icon: None,
-                key: None,
-            };
-            row = row.child(button(
-                &self.theme,
-                spec,
-                Self::click(cx, move |this, _, cx| {
-                    if active {
-                        slots::clear_song(&song.key());
-                    } else {
-                        slots::assign(n, &song);
-                        console::insert(format!("Alt+{} → {}", n + 1, song.name));
-                        console::toast(format!("Alt+{} loads {}", n + 1, song.name));
-                    }
-                    this.slot_picker = None;
-                    this.hub_version.fetch_add(1, Ordering::Release);
-                    cx.notify();
-                }),
-            ));
-        }
-        let close = self.card_button(
-            "hub-slot-close".into(),
-            p.button(Kind::Ghost),
-            Icon::Close,
-            "Cancel",
-            Self::click(cx, |this, _, cx| {
-                this.slot_picker = None;
-                cx.notify();
-            }),
-        );
-        row.child(div().flex_1()).child(close)
     }
 
     /// Centered message instead of the list.
