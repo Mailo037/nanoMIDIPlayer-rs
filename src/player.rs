@@ -1,4 +1,5 @@
-//! Playback engine for the MIDI Player (QWERTY or MIDI output) and the Drums Player.
+//! Playback engine for the MIDI Player (QWERTY or MIDI output), the Drums Player and the
+//! Guitar Player.
 //!
 //! Each playback runs on one dedicated high-priority thread. Event times are
 //! accumulated from absolute targets (no drift) and the thread sleeps until shortly
@@ -16,15 +17,17 @@ use rand::Rng;
 
 use crate::config;
 use crate::console;
+use crate::core::Target;
 use crate::keys::{Key, KeySender};
 use crate::midi_file::{self, MidiEvent, MidiSong};
-use crate::simulate::{DrumSim, PianoSim, PianoSource};
+use crate::simulate::{DrumSim, GuitarSim, PianoSim, PianoSource};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Qwerty,
     MidiOut,
     Drums,
+    Guitar,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -37,7 +40,7 @@ struct Clock {
 }
 
 pub struct Player {
-    pub mode_drums: bool,
+    target: Target,
     running: AtomicBool,
     paused: AtomicBool,
     stop: AtomicBool,
@@ -52,9 +55,9 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(mode_drums: bool, group: u32) -> Arc<Self> {
+    pub fn new(target: Target, group: u32) -> Arc<Self> {
         Arc::new(Self {
-            mode_drums,
+            target,
             running: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -179,7 +182,10 @@ impl Player {
         if let Some(handle) = self.thread.lock().take() {
             let _ = handle.join();
         }
-        let song = midi_file::load(&path)?;
+        let mut song = midi_file::load(&path)?;
+        if mode == Mode::Guitar {
+            song = Arc::new(midi_file::guitar_part(&song).0);
+        }
         let out = match (mode, output_device) {
             (Mode::MidiOut, Some(name)) => Some(open_output(&name)?),
             (Mode::MidiOut, None) => anyhow::bail!("No MIDI output device selected."),
@@ -214,10 +220,12 @@ impl Player {
                         console::log(format!("Playing MIDI file: {}", path.display()));
                     }
                     Mode::Drums => {}
+                    Mode::Guitar => console::log(format!("Playing on the guitar: {}", path.display())),
                 }
                 let mut sink = match mode {
                     Mode::Qwerty => Sink::Piano(PianoSim::new(PianoSource::Player, this.sender.clone(), this.group), HashMap::new()),
                     Mode::Drums => Sink::Drums(DrumSim::new(this.sender.clone(), this.group)),
+                    Mode::Guitar => Sink::Guitar(GuitarSim::new(this.sender.clone(), this.group), HashMap::new()),
                     Mode::MidiOut => Sink::Out(OutSink::new(out.expect("output opened"))),
                 };
                 this.run(&song, &mut sink);
@@ -232,7 +240,7 @@ impl Player {
                     clock.wall = None;
                     clock.song_pos = 0.0;
                 }
-                if !this.mode_drums {
+                if this.target != Target::Drums {
                     console::log("Playback fully stopped.");
                 }
                 this.bump();
@@ -257,19 +265,17 @@ impl Player {
     }
 
     fn loop_song(&self) -> bool {
-        let cfg = config::get().read();
-        if self.mode_drums { cfg.drums.loop_song } else { cfg.midi_player.loop_song }
+        config::get().read().loop_song(self.target)
     }
 
     fn random_fail(&self) -> (bool, f64, f64) {
         let cfg = config::get().read();
-        let rf = if self.mode_drums { &cfg.drums.random_fail } else { &cfg.midi_player.random_fail };
+        let rf = cfg.random_fail(self.target);
         (rf.enabled, rf.speed / 100.0, rf.transpose / 100.0)
     }
 
     fn release_on_pause(&self) -> bool {
-        let cfg = config::get().read();
-        if self.mode_drums { cfg.drums.release_on_pause } else { cfg.midi_player.release_on_pause }
+        config::get().read().release_on_pause(self.target)
     }
 
     fn run(&self, song: &MidiSong, sink: &mut Sink) {
@@ -376,6 +382,7 @@ impl Player {
 enum Sink {
     Piano(PianoSim, HashMap<u8, Vec<u8>>),
     Drums(DrumSim),
+    Guitar(GuitarSim, HashMap<u8, Vec<u8>>),
     Out(OutSink),
 }
 
@@ -391,6 +398,12 @@ impl Sink {
             Sink::Drums(sim) => {
                 sim.refresh();
                 sim.handle(event);
+            }
+            Sink::Guitar(sim, transposed) => {
+                sim.refresh();
+                if let Some(ev) = random_transpose(event, transposed, fail, transpose_fail, rng, |_| true) {
+                    sim.handle(ev);
+                }
             }
             Sink::Out(out) => out.handle(event, fail, transpose_fail, rng),
         }
@@ -410,6 +423,7 @@ impl Sink {
                 let backend = sim.backend();
                 sim.sender.release_all(backend);
             }
+            Sink::Guitar(sim, _) => sim.release_all(),
             Sink::Out(out) => out.release_notes(),
         }
     }
@@ -421,6 +435,10 @@ impl Sink {
                 sim.release_all();
             }
             Sink::Drums(sim) => sim.release_all(),
+            Sink::Guitar(sim, transposed) => {
+                transposed.clear();
+                sim.release_all();
+            }
             Sink::Out(out) => out.release_notes(),
         }
     }

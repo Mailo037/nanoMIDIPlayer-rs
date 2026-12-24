@@ -5,6 +5,7 @@ mod console;
 mod core;
 mod focus;
 mod hub;
+mod install;
 mod keys;
 mod live;
 mod logging;
@@ -51,6 +52,9 @@ fn start_telemetry() {
 
 fn main() {
     logging::init();
+    if install::handle_args() {
+        return;
+    }
     let store = config::init();
     let (ui_cfg, debug) = {
         let cfg = store.read();
@@ -76,6 +80,7 @@ fn main() {
         start_telemetry();
     }
     update::on_startup();
+    install::on_startup();
 
     Application::new().with_assets(ui::Assets).run(move |cx: &mut App| {
         ui::load_fonts(cx);

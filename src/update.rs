@@ -184,7 +184,7 @@ fn short_error(e: &anyhow::Error) -> String {
 }
 
 /// `<exe>.<suffix>` next to the running binary (`nanoMIDIPlayer.exe.old`, …).
-fn side_file(exe: &Path, suffix: &str) -> PathBuf {
+pub fn side_file(exe: &Path, suffix: &str) -> PathBuf {
     let name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "nanoMIDIPlayer".into());
     exe.with_file_name(format!("{name}.{suffix}"))
 }
@@ -261,12 +261,19 @@ fn download_and_swap(url: &str, size: u64) -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
     }
-    let old = old_path(&exe);
+    swap_in(&new, &exe)
+}
+
+/// Puts `new` in the place of `exe`, which may be running. The old file stays as `.old`.
+pub fn swap_in(new: &Path, exe: &Path) -> anyhow::Result<()> {
+    let old = old_path(exe);
     let _ = std::fs::remove_file(&old);
-    std::fs::rename(&exe, &old)?;
-    if let Err(e) = std::fs::rename(&new, &exe) {
-        let _ = std::fs::rename(&old, &exe);
-        let _ = std::fs::remove_file(&new);
+    if exe.exists() {
+        std::fs::rename(exe, &old)?;
+    }
+    if let Err(e) = std::fs::rename(new, exe) {
+        let _ = std::fs::rename(&old, exe);
+        let _ = std::fs::remove_file(new);
         return Err(e.into());
     }
     Ok(())

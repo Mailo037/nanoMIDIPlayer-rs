@@ -20,11 +20,11 @@ pub fn start(core: Arc<Core>) {
     std::thread::Builder::new()
         .name("focus-watch".into())
         .spawn(move || {
-            let mut watches = [Watch::default(); 2];
+            let mut watches = [Watch::default(); Target::ALL.len()];
             loop {
                 std::thread::sleep(Duration::from_millis(60));
                 let enabled = config::get().read().app_ui.pause_on_focus_loss;
-                for (i, target) in [Target::Midi, Target::Drums].into_iter().enumerate() {
+                for (i, target) in Target::ALL.into_iter().enumerate() {
                     check(&core, target, enabled, &mut watches[i]);
                 }
             }
@@ -33,10 +33,7 @@ pub fn start(core: Arc<Core>) {
 }
 
 fn check(core: &Core, target: Target, enabled: bool, watch: &mut Watch) {
-    let player = match target {
-        Target::Midi => &core.piano,
-        Target::Drums => &core.drums,
-    };
+    let player = core.player(target);
     let flag = &core.auto_paused[target as usize];
     // MIDI device output presses no keys, so focus doesn't matter there.
     let midi_out = target == Target::Midi && config::get().read().midi_player.use_midi_output;

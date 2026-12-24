@@ -1,17 +1,32 @@
-//! MIDI → QWERTY translation (piano and drums), ported 1:1 from the original
-//! `simulateKey` / `parseMidi` logic but with all lookups precomputed into arrays.
+//! MIDI → QWERTY translation. Piano and drums are ported 1:1 from the original
+//! `simulateKey` / `parseMidi` logic but with all lookups precomputed into arrays; the
+//! guitar is new in this fork.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
-use crate::config::{self, DrumsConfig, MidiPlayerConfig, MidiToQwertyConfig, PianoMap};
+use parking_lot::Mutex;
+
+use crate::config::{self, DrumsConfig, GuitarConfig, GuitarLayout, MidiPlayerConfig, MidiToQwertyConfig, PianoMap};
 use crate::console;
 use crate::keys::{Backend, Key, KeySender};
 use crate::midi_file::MidiEvent;
 use crate::scheduler;
 
 const SHIFTED_SYMBOLS: &[char] = &['!', '@', '$', '%', '^', '*', '('];
+
+/// One key less is held down; never below zero.
+fn count_down(count: &AtomicI64) {
+    let mut now = count.load(Ordering::Relaxed);
+    while now > 0 {
+        match count.compare_exchange_weak(now, now - 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(other) => now = other,
+        }
+    }
+}
 
 fn note_table(map: &std::collections::BTreeMap<String, String>) -> [Option<char>; 128] {
     let mut table = [None; 128];
@@ -205,7 +220,7 @@ impl PianoSim {
             let count = self.held_count.clone();
             scheduler::schedule(self.group, hold, move || {
                 sender.release(key, backend);
-                let _ = count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some((v - 1).max(0)));
+                count_down(&count);
             });
         }
     }
@@ -277,9 +292,7 @@ impl PianoSim {
             } else {
                 self.release(Key::Char(lower));
             }
-            let _ = self
-                .held_count
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some((v - 1).max(0)));
+            count_down(&self.held_count);
         }
         Some(note)
     }
@@ -425,16 +438,14 @@ impl DrumSim {
                     let count = self.held_count.clone();
                     scheduler::schedule(self.group, hold, move || {
                         sender.release(key, backend);
-                        let _ = count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some((v - 1).max(0)));
+                        count_down(&count);
                     });
                 }
             }
             MidiEvent::NoteOn { note, .. } | MidiEvent::NoteOff { note, .. } => {
                 let Some(c) = self.settings.map[note as usize] else { return };
                 self.sender.release(Key::Char(c), self.settings.backend);
-                let _ = self
-                    .held_count
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some((v - 1).max(0)));
+                count_down(&self.held_count);
             }
             _ => {}
         }
@@ -444,5 +455,232 @@ impl DrumSim {
         scheduler::clear(self.group);
         self.sender.release_all(self.settings.backend);
         self.held_count.store(0, Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guitar
+// ---------------------------------------------------------------------------
+
+/// Doubled guitar tracks hit the same key almost at once: closer hits count as one.
+const DOUBLE_HIT: Duration = Duration::from_millis(15);
+
+/// Splits a key from the map into the key itself and whether Shift is held for it.
+fn split_shift(c: char) -> (char, bool) {
+    const SYMBOLS: &str = "!@#$%^&*()";
+    match SYMBOLS.find(c) {
+        Some(i) => (b"1234567890"[i] as char, true),
+        None => (c.to_ascii_lowercase(), c.is_ascii_uppercase()),
+    }
+}
+
+pub struct GuitarSettings {
+    backend: Backend,
+    hold: Option<Duration>,
+    finger_limit: Option<i64>,
+    offset: i64,
+    map: [Option<char>; 128],
+}
+
+impl GuitarSettings {
+    pub fn from_config(c: &GuitarConfig) -> Self {
+        Self {
+            backend: Backend::from_name(&c.input_module),
+            hold: c
+                .custom_hold_length
+                .enabled
+                .then(|| Duration::from_secs_f64(c.custom_hold_length.note_length.max(0.0))),
+            finger_limit: (c.finger_limit <= 10).then_some(c.finger_limit),
+            offset: c.pitch_offset + c.transpose_offset,
+            map: note_table(match c.key_layout {
+                GuitarLayout::Piano => &c.guitar_map.piano,
+                GuitarLayout::Strings => &c.guitar_map.strings,
+            }),
+        }
+    }
+
+    /// Key for a note. Notes a guitar doesn't have move by octaves until they fit.
+    fn key(&self, note: u8) -> Option<(char, bool)> {
+        let low = self.map.iter().position(Option::is_some)? as i64;
+        let high = self.map.iter().rposition(Option::is_some)? as i64;
+        let mut n = note as i64 + self.offset;
+        while n < low {
+            n += 12;
+        }
+        while n > high {
+            n -= 12;
+        }
+        self.map.get(usize::try_from(n).ok()?).copied().flatten().map(split_shift)
+    }
+}
+
+/// The note that holds a key down.
+struct HeldKey {
+    channel: u8,
+    note: u8,
+    since: Instant,
+}
+
+pub struct GuitarSim {
+    sender: Arc<KeySender>,
+    settings: GuitarSettings,
+    generation: u64,
+    held: Arc<Mutex<HashMap<char, HeldKey>>>,
+    group: u32,
+}
+
+impl GuitarSim {
+    pub fn new(sender: Arc<KeySender>, group: u32) -> Self {
+        let store = config::get();
+        Self {
+            sender,
+            generation: store.generation(),
+            settings: GuitarSettings::from_config(&store.read().guitar),
+            held: Default::default(),
+            group,
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        let store = config::get();
+        if store.generation() != self.generation {
+            let new = GuitarSettings::from_config(&store.read().guitar);
+            // Other keys from now on: let go of the old ones first.
+            if new.map != self.settings.map || new.offset != self.settings.offset || new.backend != self.settings.backend {
+                self.release_all();
+            }
+            self.generation = store.generation();
+            self.settings = new;
+        }
+    }
+
+    pub fn handle(&mut self, event: MidiEvent) {
+        match event {
+            MidiEvent::NoteOn { channel, note, velocity } if velocity > 0 => self.press(channel, note),
+            MidiEvent::NoteOn { channel, note, .. } | MidiEvent::NoteOff { channel, note, .. } => {
+                let mut held = self.held.lock();
+                let key = held.iter().find(|(_, h)| h.note == note && h.channel == channel).map(|(c, _)| *c);
+                if let Some(c) = key {
+                    held.remove(&c);
+                    self.sender.release(Key::Char(c), self.settings.backend);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn press(&self, channel: u8, note: u8) {
+        let Some((c, shift)) = self.settings.key(note) else {
+            console::log(format!("out of range: {note}"));
+            return;
+        };
+        let backend = self.settings.backend;
+        let key = Key::Char(c);
+        let since = Instant::now();
+        {
+            let mut held = self.held.lock();
+            match held.get(&c) {
+                Some(h) if since.duration_since(h.since) < DOUBLE_HIT => return,
+                // Plucked again while it still sounds.
+                Some(_) => self.sender.release(key, backend),
+                None => {
+                    if let Some(limit) = self.settings.finger_limit.filter(|l| held.len() as i64 >= *l) {
+                        console::log(format!("Finger limit ({limit}) reached, skipping note"));
+                        return;
+                    }
+                }
+            }
+            held.insert(c, HeldKey { channel, note, since });
+            if shift {
+                self.sender.press(Key::Shift, backend);
+            }
+            self.sender.press(key, backend);
+            if shift {
+                self.sender.release(Key::Shift, backend);
+            }
+        }
+        if let Some(hold) = self.settings.hold {
+            let (sender, held) = (self.sender.clone(), self.held.clone());
+            scheduler::schedule(self.group, hold, move || {
+                let mut held = held.lock();
+                // Another note may have taken the key by now.
+                if held.get(&c).is_some_and(|h| h.since == since) {
+                    held.remove(&c);
+                    sender.release(key, backend);
+                }
+            });
+        }
+    }
+
+    pub fn release_all(&mut self) {
+        scheduler::clear(self.group);
+        self.held.lock().clear();
+        self.sender.release_all(self.settings.backend);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn guitar(layout: GuitarLayout) -> GuitarSettings {
+        let mut c = config::Config::defaults().guitar;
+        c.key_layout = layout;
+        GuitarSettings::from_config(&c)
+    }
+
+    #[test]
+    fn guitar_keys_like_the_piano() {
+        let g = guitar(GuitarLayout::Piano);
+        assert_eq!(g.key(60), Some(('t', false)));
+        assert_eq!(g.key(61), Some(('t', true)));
+        assert_eq!(g.key(42), Some(('4', true)));
+    }
+
+    #[test]
+    fn guitar_keys_per_string() {
+        let g = guitar(GuitarLayout::Strings);
+        // Open low E, A and D strings.
+        assert_eq!((g.key(40), g.key(45), g.key(50)), (Some(('z', false)), Some(('a', false)), Some(('q', false))));
+        // Open B string and the third fret of the high E string.
+        assert_eq!((g.key(59), g.key(67)), (Some(('q', true)), Some(('3', true))));
+    }
+
+    #[test]
+    fn guitar_holds_and_releases_keys() {
+        let mut settings = guitar(GuitarLayout::Piano);
+        settings.finger_limit = Some(2);
+        let mut sim = GuitarSim { sender: KeySender::new(false), settings, generation: 0, held: Default::default(), group: 99 };
+        let on = |channel, note| MidiEvent::NoteOn { channel, note, velocity: 90 };
+        let off = |channel, note| MidiEvent::NoteOff { channel, note, velocity: 0 };
+        let keys = |s: &str| s.chars().map(Key::Char).collect::<Vec<_>>();
+
+        // 61 is Shift + t: Shift itself does not stay down.
+        sim.handle(on(0, 61));
+        sim.handle(on(0, 64));
+        assert_eq!(sim.sender.held(), keys("tu"));
+        // Two fingers are down already.
+        sim.handle(on(0, 67));
+        assert_eq!(sim.sender.held(), keys("tu"));
+        // The end of a skipped note changes nothing, and a doubled track doesn't let go early.
+        sim.handle(off(0, 67));
+        sim.handle(on(1, 64));
+        sim.handle(off(1, 64));
+        assert_eq!(sim.sender.held(), keys("tu"));
+        sim.handle(off(0, 61));
+        assert_eq!(sim.sender.held(), keys("u"));
+        sim.handle(on(0, 67));
+        assert_eq!(sim.sender.held(), keys("ou"));
+        sim.release_all();
+        assert!(sim.sender.held().is_empty() && sim.held.lock().is_empty());
+    }
+
+    #[test]
+    fn guitar_moves_notes_into_its_range() {
+        for layout in [GuitarLayout::Piano, GuitarLayout::Strings] {
+            let g = guitar(layout);
+            assert!((0..128).all(|n| g.key(n).is_some()));
+            assert_eq!(g.key(28), g.key(40));
+        }
     }
 }

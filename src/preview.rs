@@ -98,7 +98,7 @@ impl Preview {
                 MidiEvent::NoteOn { channel, note, velocity } => [0x90 | channel, note, velocity],
                 MidiEvent::NoteOff { channel, note, velocity } => [0x80 | channel, note, velocity],
                 MidiEvent::Control { channel, control, value } => [0xB0 | channel, control, value],
-                MidiEvent::Other => continue,
+                MidiEvent::Program { .. } | MidiEvent::Other => continue,
             };
             conn.send(&msg);
         }

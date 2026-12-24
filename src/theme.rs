@@ -116,9 +116,10 @@ pub fn sniff_format(bytes: &[u8]) -> Option<ImageFormat> {
 /// It is still in many data folders and on the theme server.
 fn is_old_default(json: &Value) -> bool {
     let player = &json["Theme"]["MidiPlayer"];
-    json["Name"].as_str() == Some("Dark (Default)")
-        && player["BackgroundColor"].as_str() == Some("#0a0a0a")
-        && player["PlayColor"].as_str() == Some("#008000")
+    let original = player["BackgroundColor"].as_str() == Some("#0a0a0a") && player["PlayColor"].as_str() == Some("#008000");
+    // Version 1.4.0 had the sidebar in the color of the page.
+    let v1_4 = player["BackgroundColor"].as_str() == Some("#131414") && json["Theme"]["Navigation"]["BackColor"].as_str() == Some("#131414");
+    json["Name"].as_str() == Some("Dark (Default)") && (original || v1_4)
 }
 
 impl Theme {
@@ -238,6 +239,9 @@ pub fn custom_theme_names() -> Vec<String> {
 pub fn install_theme(name: &str, remote: &[(String, String)]) -> anyhow::Result<Theme> {
     let text = if let Some(file) = name.strip_suffix(" (Custom)") {
         std::fs::read_to_string(custom_themes_dir().join(file))?
+    } else if name == Theme::default_theme().name {
+        // Part of the app: the server lists it under another name.
+        DEFAULT_THEME.to_string()
     } else {
         let url = remote
             .iter()
@@ -266,6 +270,10 @@ mod tests {
         let old = r##"{"Name":"Dark (Default)","Theme":{"MidiPlayer":{"BackgroundColor":"#0a0a0a","PlayColor":"#008000"}}}"##;
         let new = Theme::default_theme().color("MidiPlayer", "PlayColor");
         assert_eq!(Theme::from_json(old).unwrap().color("MidiPlayer", "PlayColor"), new);
+
+        let v1_4 = r##"{"Name":"Dark (Default)","Theme":{"Navigation":{"BackColor":"#131414"},"MidiPlayer":{"BackgroundColor":"#131414"}}}"##;
+        let new = Theme::default_theme().color("Navigation", "BackColor");
+        assert_eq!(Theme::from_json(v1_4).unwrap().color("Navigation", "BackColor"), new);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use super::palette::{Kind, Palette, shade};
 use super::widgets::*;
 use super::{DropId, DropdownOptions, EntryId, HubView, MenuItem, RootView};
 use crate::{console, net};
-use crate::core::{Tab, Target};
+use crate::core::Target;
 use crate::hub::{self, HubStatus, SortMode};
 use crate::preview::PreviewState;
 use crate::slots;
@@ -270,17 +270,21 @@ impl RootView {
         div().flex().flex_col().gap(px(4.)).child(card).child(self.slot_picker_row(midi, slot, p, cx))
     }
 
-    /// Downloads a song and loads it into the MIDI Player (optionally starting it).
+    /// Downloads a song and loads it into "Play a song" (optionally starting it).
     fn hub_load(&mut self, file: String, play: bool, cx: &mut Context<Self>) {
+        self.hub_load_into(Target::Midi, file, play, cx);
+    }
+
+    fn hub_load_into(&mut self, target: Target, file: String, play: bool, cx: &mut Context<Self>) {
         let core = self.core.clone();
         console::toast("Downloading");
         std::thread::spawn(move || match hub::download_midi(&file) {
             Ok(path) => {
-                core.use_file(Target::Midi, &path);
+                core.use_file(target, &path);
                 console::log("Downloaded MIDI File:");
                 console::insert(path.display().to_string());
                 if play {
-                    core.start(Target::Midi);
+                    core.start(target);
                     console::toast("Playing. Click into your game.");
                 } else {
                     console::toast("Song loaded");
@@ -291,7 +295,7 @@ impl RootView {
                 console::toast("Download failed");
             }
         });
-        self.show_tab(Tab::Midi, cx);
+        self.show_tab(target.tab(), cx);
     }
 
     fn hub_song_menu(&self, midi: &hub::HubMidi) -> Vec<MenuItem> {
@@ -304,12 +308,13 @@ impl RootView {
         let url = midi.page_url();
         let title = if midi.artists.is_empty() { midi.name.clone() } else { format!("{} by {}", midi.name, midi.artists) };
 
-        let (f1, f2, f3) = (file.clone().unwrap_or_default(), file.clone().unwrap_or_default(), file.clone().unwrap_or_default());
+        let (f1, f2, f3, f4) = (file.clone().unwrap_or_default(), file.clone().unwrap_or_default(), file.clone().unwrap_or_default(), file.clone().unwrap_or_default());
         let (k1, k2, k3, k4) = (key.clone(), key.clone(), key.clone(), key.clone());
         let (u1, u2) = (url.clone().unwrap_or_default(), url.clone().unwrap_or_default());
         let mut items = vec![
             MenuItem::title(ellipsize(&title, 12.0, 260.0)),
             MenuItem::new(Icon::Play, "Play now", move |this, _, cx| this.hub_load(f1.clone(), true, cx)).enabled(has_file),
+            MenuItem::new(Icon::Guitar, "Play on the guitar", move |this, _, cx| this.hub_load_into(Target::Guitar, f4.clone(), true, cx)).enabled(has_file),
             MenuItem::new(Icon::Download, "Load without playing", move |this, _, cx| this.hub_load(f2.clone(), false, cx)).enabled(has_file),
             MenuItem::new(if previewing { Icon::Stop } else { Icon::Music }, if previewing { "Stop the preview" } else { "Listen to the first 30 seconds" }, move |this, _, cx| {
                 this.toggle_preview(&k1, &f3);

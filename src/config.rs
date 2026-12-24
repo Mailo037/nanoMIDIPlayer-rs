@@ -13,9 +13,18 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
+use crate::core::Target;
+
 pub const DEFAULT_CONFIG: &str = include_str!("../assets/defaultConfig.json");
 
+/// Settings, songs, themes and logs. `NANOMIDI_DATA_DIR` moves it, to test the app without
+/// touching the real settings.
 pub fn base_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("NANOMIDI_DATA_DIR").filter(|d| !d.is_empty()) {
+        let dir = PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
     let docs = dirs::document_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join("Documents")))
         .unwrap_or_else(|| PathBuf::from("."));
@@ -150,6 +159,56 @@ pub struct DrumsConfig {
     pub drums_map: BTreeMap<String, String>,
 }
 
+/// Which keys a game uses for its guitar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum GuitarLayout {
+    /// One row of keys per string, one key per fret.
+    Strings,
+    /// The keys of the virtual piano; also used for unknown values.
+    #[default]
+    #[serde(other)]
+    Piano,
+}
+
+/// Note number to key for both layouts. Capital letters and `!@#$%^&*()` mean Shift.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GuitarMap {
+    pub piano: BTreeMap<String, String>,
+    pub strings: BTreeMap<String, String>,
+}
+
+/// Only in this fork; the original app ignores it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GuitarConfig {
+    #[serde(rename = "currentFile")]
+    pub current_file: String,
+    #[serde(rename = "midiList")]
+    pub midi_list: Vec<String>,
+    #[serde(rename = "inputModule")]
+    pub input_module: String,
+    #[serde(rename = "loopSong")]
+    pub loop_song: bool,
+    #[serde(rename = "decreaseSize", deserialize_with = "de_f64")]
+    pub decrease_size: f64,
+    #[serde(rename = "releaseOnPause")]
+    pub release_on_pause: bool,
+    #[serde(rename = "customHoldLength")]
+    pub custom_hold_length: HoldLength,
+    #[serde(rename = "fingerLimit", deserialize_with = "de_i64")]
+    pub finger_limit: i64,
+    #[serde(rename = "randomFail")]
+    pub random_fail: RandomFail,
+    #[serde(rename = "pitchOffset", deserialize_with = "de_i64")]
+    pub pitch_offset: i64,
+    #[serde(rename = "transposeOffset", deserialize_with = "de_i64")]
+    pub transpose_offset: i64,
+    #[serde(rename = "keyLayout")]
+    pub key_layout: GuitarLayout,
+    #[serde(rename = "guitarMap")]
+    pub guitar_map: GuitarMap,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MidiToQwertyConfig {
     #[serde(rename = "inputModule")]
@@ -255,6 +314,9 @@ pub struct AppUi {
     pub pause_on_focus_loss: bool,
     #[serde(rename = "sidebarCollapsed", default)]
     pub sidebar_collapsed: bool,
+    /// The offer to install the app was closed (see `install.rs`).
+    #[serde(rename = "installOfferClosed", default)]
+    pub install_offer_closed: bool,
 }
 
 fn default_true() -> bool {
@@ -267,6 +329,8 @@ pub struct Config {
     pub midi_player: MidiPlayerConfig,
     #[serde(rename = "drumsMacro")]
     pub drums: DrumsConfig,
+    #[serde(rename = "guitarMacro")]
+    pub guitar: GuitarConfig,
     #[serde(rename = "midiToQwerty")]
     pub midi_to_qwerty: MidiToQwertyConfig,
     pub hotkeys: Hotkeys,
@@ -291,6 +355,75 @@ fn deep_merge(target: &mut Value, defaults: &Value) {
                     }
                 }
             }
+        }
+    }
+}
+
+/// The settings that every player has.
+impl Config {
+    /// Song list and current song.
+    pub fn songs_mut(&mut self, target: Target) -> (&mut Vec<String>, &mut String) {
+        match target {
+            Target::Midi => (&mut self.midi_player.midi_list, &mut self.midi_player.current_file),
+            Target::Drums => (&mut self.drums.midi_list, &mut self.drums.current_file),
+            Target::Guitar => (&mut self.guitar.midi_list, &mut self.guitar.current_file),
+        }
+    }
+
+    pub fn loop_song(&self, target: Target) -> bool {
+        match target {
+            Target::Midi => self.midi_player.loop_song,
+            Target::Drums => self.drums.loop_song,
+            Target::Guitar => self.guitar.loop_song,
+        }
+    }
+
+    pub fn set_loop_song(&mut self, target: Target, on: bool) {
+        match target {
+            Target::Midi => self.midi_player.loop_song = on,
+            Target::Drums => self.drums.loop_song = on,
+            Target::Guitar => self.guitar.loop_song = on,
+        }
+    }
+
+    pub fn release_on_pause(&self, target: Target) -> bool {
+        match target {
+            Target::Midi => self.midi_player.release_on_pause,
+            Target::Drums => self.drums.release_on_pause,
+            Target::Guitar => self.guitar.release_on_pause,
+        }
+    }
+
+    pub fn random_fail(&self, target: Target) -> &RandomFail {
+        match target {
+            Target::Midi => &self.midi_player.random_fail,
+            Target::Drums => &self.drums.random_fail,
+            Target::Guitar => &self.guitar.random_fail,
+        }
+    }
+
+    /// Speed step of the hotkeys in percent.
+    pub fn speed_step(&self, target: Target) -> f64 {
+        match target {
+            Target::Midi => self.midi_player.decrease_size,
+            Target::Drums => self.drums.decrease_size,
+            Target::Guitar => self.guitar.decrease_size,
+        }
+    }
+
+    pub fn finger_limit(&self, target: Target) -> i64 {
+        match target {
+            Target::Midi => self.midi_player.finger_limit,
+            Target::Drums => self.drums.finger_limit,
+            Target::Guitar => self.guitar.finger_limit,
+        }
+    }
+
+    pub fn set_finger_limit(&mut self, target: Target, limit: i64) {
+        match target {
+            Target::Midi => self.midi_player.finger_limit = limit,
+            Target::Drums => self.drums.finger_limit = limit,
+            Target::Guitar => self.guitar.finger_limit = limit,
         }
     }
 }

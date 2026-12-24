@@ -3,8 +3,8 @@
 ## Design language
 - **Feel**: a calm, dark music player. The song comes first, everything else stays quiet.
 - **Surface**: things stand out by a slightly lighter fill, never by an outline. Only menus, tooltips, toasts and dialogs have a shadow.
-- **Shape**: one radius, 10 px. 6 px for keycaps and for things inside a padded box. Fully round only for switches, sliders and dots. The page has a round corner where it meets the sidebar.
-- **Color**: near-black greys, two text strengths, one green accent for the main action and what is on. Red only for deleting.
+- **Shape**: one radius, 10 px. 6 px for keycaps and for things inside a padded box. Fully round only for switches, sliders and dots. Title bar and sidebar are one frame in their own color; the page sits in it with a round corner.
+- **Color**: near-black greys, a lighter grey frame, two text strengths, one green accent for the main action and what is on. Red only for deleting.
 - **Type**: Figtree, 13 px, medium / semibold / bold. Sentence case, no ALL-CAPS.
 - **Motion**: 160 ms fades and moves, 220 ms for the sidebar, ease-out. Nothing pops in. "Reduce motion" in Windows turns movement off.
 - **Signature**: the song as a picture of its notes, which is also the timeline.
@@ -15,7 +15,8 @@ Defined in `src/ui/palette.rs` (colors) and `src/ui/widgets.rs` (sizes). The col
 
 | Token | Value | Use |
 |---|---|---|
-| `bg` | `#131414` | window |
+| `bg` | `#131414` | page |
+| frame | `#212323` | title bar and sidebar (`navigation_palette`) |
 | `s1` | `#1b1c1c` | panels, tiles, cards |
 | `s2` | `#262828` | buttons, fields, the selected row |
 | `s3` | `#3a3d3c` | slider tracks, switches that are off |
@@ -29,7 +30,7 @@ Defined in `src/ui/palette.rs` (colors) and `src/ui/widgets.rs` (sizes). The col
 
 Spacing goes in steps of 4 px: 8 between tiles, 12 from heading to content, 16 or 20 inside panels, 24 between sections. Headings are 15 px, the song title is 22 px.
 
-Themes only set colors. `s1`, `s3` and the menu colors are derived from the theme's background, so a new component must take its colors from `Palette`, never from a fixed value. Exception: the close button of the window turns the usual Windows red.
+Themes only set colors. `s1`, `s3` and the menu colors are derived from the theme's background, and so is the frame if a theme gives it the color of the page. A new component must take its colors from `Palette`, never from a fixed value. Exception: the close button of the window turns the usual Windows red.
 
 ## Components
 Use what is in `widgets.rs` and `base.rs`: `button` / `action` (with `Kind`), `switch`, `slider`, `dropdown`, `entry`, `keycap`, `scroll_frame`, `card`, `section`, `form_row`, `option_tiles`, `columns`. Need a variant? Add it there.

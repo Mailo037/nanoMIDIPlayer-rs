@@ -1,4 +1,4 @@
-//! "Play a song" and "Play drums": the song with its picture and playback buttons on top,
+//! "Play a song", "Play drums" and "Play guitar": the song with its picture and playback buttons on top,
 //! below it how the song is played, the hotkeys and the log.
 
 use gpui::prelude::*;
@@ -10,7 +10,7 @@ use super::note_roll::{self, RollColors};
 use super::palette::{Kind, Palette, shade};
 use super::widgets::*;
 use super::{Control, DropId, DropdownOptions, EntryId, MenuItem, RootView, SettingsSection};
-use crate::config;
+use crate::config::{self, Config, GuitarLayout};
 use crate::console;
 use crate::core::{Core, FileList, Tab, Target};
 use crate::midi_file::format_time;
@@ -25,17 +25,15 @@ const ROLL_H: f32 = 92.0;
 
 fn section_of(target: Target) -> &'static str {
     match target {
-        Target::Midi => "MidiPlayer",
+        // Themes have no colors of their own for the guitar.
+        Target::Midi | Target::Guitar => "MidiPlayer",
         Target::Drums => "DrumsMacro",
     }
 }
 
 impl RootView {
     fn player_of(&self, target: Target) -> std::sync::Arc<crate::player::Player> {
-        match target {
-            Target::Midi => self.core.piano.clone(),
-            Target::Drums => self.core.drums.clone(),
-        }
+        self.core.player(target).clone()
     }
 
     fn files_of(&self, target: Target) -> FileList {
@@ -43,6 +41,7 @@ impl RootView {
         match target {
             Target::Midi => state.midi.clone(),
             Target::Drums => state.drums.clone(),
+            Target::Guitar => state.guitar.clone(),
         }
     }
 
@@ -55,10 +54,7 @@ impl RootView {
         let has_file = self.core.current_file(target).is_some();
         let hk = config::get().read().hotkeys.clone();
         let speed = (player.speed() * 100.0).round();
-        let loop_on = {
-            let c = config::get().read();
-            if target == Target::Midi { c.midi_player.loop_song } else { c.drums.loop_song }
-        };
+        let loop_on = config::get().read().loop_song(target);
         let mut items = vec![
             if !running {
                 MenuItem::new(Icon::Play, "Play", move |this, _, cx| {
@@ -98,10 +94,7 @@ impl RootView {
         }
         items.push(MenuItem::Separator);
         items.push(MenuItem::check("Repeat song", loop_on, move |this, _, cx| {
-            config::get().update(|c| match target {
-                Target::Midi => c.midi_player.loop_song = !loop_on,
-                Target::Drums => c.drums.loop_song = !loop_on,
-            });
+            config::get().update(|c| c.set_loop_song(target, !loop_on));
             this.core.bump();
             cx.notify();
         }));
@@ -127,7 +120,7 @@ impl RootView {
                 cx.notify();
             }),
         ];
-        if target == Target::Midi {
+        if target != Target::Drums {
             items.push(MenuItem::new(Icon::Search, "Find songs in the MIDI Hub", |this, _, cx| this.show_tab(Tab::Hub, cx)));
         }
         let remove_icon = if deletes { Icon::Trash } else { Icon::Close };
@@ -177,7 +170,7 @@ impl RootView {
             this.core.select_file(target)
         });
         let mut buttons = div().flex().gap(px(8.)).pt(px(16.)).child(open);
-        let hint = if target == Target::Midi {
+        let hint = if target != Target::Drums {
             let hub = self.action(p, "open-hub", Kind::Neutral, Some(Icon::Search), "Find in the MIDI Hub", true, cx, |this, _, cx| this.show_tab(Tab::Hub, cx));
             buttons = buttons.child(hub);
             "Open a MIDI file from your computer or find one in the MIDI Hub."
@@ -201,8 +194,10 @@ impl RootView {
     fn status_line(&self, target: Target, files: &FileList, use_device: bool) -> &'static str {
         let player = self.player_of(target);
         if !player.is_running() {
-            if target == Target::Drums && files.notes.is_empty() {
+            if target == Target::Drums && !files.has_track {
                 "This file has no drum track."
+            } else if target == Target::Guitar && !files.has_track {
+                "No guitar track in this song, so the guitar plays all notes."
             } else if use_device {
                 "Press Play to send the notes to your MIDI device."
             } else {
@@ -225,7 +220,11 @@ impl RootView {
         let name = files.current.as_deref().map(song_name).unwrap_or_default();
         let names = files.files.iter().map(|f| song_name(f)).collect();
         let paths = files.files.clone();
-        let id = if target == Target::Midi { DropId::MidiFile } else { DropId::DrumsFile };
+        let id = match target {
+            Target::Midi => DropId::MidiFile,
+            Target::Drums => DropId::DrumsFile,
+            Target::Guitar => DropId::GuitarFile,
+        };
         let options = DropdownOptions { label: Some("Change song"), menu_width: 340.0, ..Default::default() };
         let songs = self.dropdown(id, options, name.clone(), names, p, cx, move |this, i, _, _| {
             if let Some(path) = paths.get(i) {
@@ -352,7 +351,11 @@ impl RootView {
             .child(self.tip(restart, "Start again from the beginning"))
             .child(self.tip(more, "Speed presets, repeat and more"));
 
-        let speed = if target == Target::Midi { Control::MidiSpeed } else { Control::DrumsSpeed };
+        let speed = match target {
+            Target::Midi => Control::MidiSpeed,
+            Target::Drums => Control::DrumsSpeed,
+            Target::Guitar => Control::GuitarSpeed,
+        };
         let changed = (speed.get(&self.core) - 100.0).abs() > 0.5;
         let reset = self.action(p, format!("reset-{speed:?}"), Kind::Ghost, Some(Icon::Restart), "", true, cx, move |this, _, _| speed.reset(&this.core));
         let reset = self.tip(reset, "Back to normal speed");
@@ -376,38 +379,62 @@ impl RootView {
 
     /// "Most keys at once": 1 to 10 or no limit.
     fn finger_select(&self, target: Target, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let limit = {
-            let c = config::get().read();
-            if target == Target::Midi { c.midi_player.finger_limit } else { c.drums.finger_limit }
-        };
+        let limit = config::get().read().finger_limit(target);
         let name = |n: i64| match n {
             1 => "1 key".to_string(),
             2..NO_LIMIT => format!("{n} keys"),
             _ => "No limit".to_string(),
         };
-        let id = if target == Target::Midi { DropId::MidiFingers } else { DropId::DrumsFingers };
+        let id = match target {
+            Target::Midi => DropId::MidiFingers,
+            Target::Drums => DropId::DrumsFingers,
+            Target::Guitar => DropId::GuitarFingers,
+        };
         let names = (1..=NO_LIMIT).rev().map(name).collect();
         self.dropdown(id, DropdownOptions::default(), name(limit), names, p, cx, move |_, i, _, _| {
             let limit = NO_LIMIT - i as i64;
-            config::get().update(|c| match target {
-                Target::Midi => c.midi_player.finger_limit = limit,
-                Target::Drums => c.drums.finger_limit = limit,
-            });
+            config::get().update(|c| c.set_finger_limit(target, limit));
         })
+    }
+
+    fn octave_select(&self, id: DropId, offset: i64, p: &Palette, cx: &mut Context<Self>, set: fn(&mut Config, i64)) -> Div {
+        let name = PITCHES.iter().find(|x| x.1 == offset).map_or("Middle", |x| x.0);
+        let names = PITCHES.iter().map(|x| x.0.to_string()).collect();
+        self.dropdown(id, DropdownOptions::default(), name.into(), names, p, cx, move |_, i, _, _| config::get().update(|c| set(c, PITCHES[i].1)))
+    }
+
+    fn key_select(&self, id: DropId, offset: i64, p: &Palette, cx: &mut Context<Self>, set: fn(&mut Config, i64)) -> Div {
+        let name = KEYS.get(offset as usize).copied().unwrap_or("C");
+        let names = KEYS.iter().map(|k| k.to_string()).collect();
+        self.dropdown(id, DropdownOptions::default(), name.into(), names, p, cx, move |_, i, _, _| config::get().update(|c| set(c, i as i64)))
+    }
+
+    fn guitar_selects(&self, p: &Palette, width: f32, cx: &mut Context<Self>) -> Div {
+        const LAYOUTS: [(&str, GuitarLayout); 2] = [("Like the piano", GuitarLayout::Piano), ("One row per string", GuitarLayout::Strings)];
+        let cfg = config::get().read().guitar.clone();
+        let layout = LAYOUTS.iter().find(|l| l.1 == cfg.key_layout).map_or("", |l| l.0);
+        let layouts = LAYOUTS.iter().map(|l| l.0.to_string()).collect();
+        let layout = self.dropdown(DropId::GuitarLayout, DropdownOptions::default(), layout.into(), layouts, p, cx, |_, i, _, _| {
+            config::get().update(|c| c.guitar.key_layout = LAYOUTS[i].1)
+        });
+        let octave = self.octave_select(DropId::GuitarPitch, cfg.pitch_offset, p, cx, |c, v| c.guitar.pitch_offset = v);
+        let key = self.key_select(DropId::GuitarKey, cfg.transpose_offset, p, cx, |c, v| c.guitar.transpose_offset = v);
+        let fingers = self.finger_select(Target::Guitar, p, cx);
+        self.columns(
+            vec![
+                self.labelled(p, "Keys in your game", layout),
+                self.labelled(p, "Octave", octave),
+                self.labelled(p, "Key", key),
+                self.labelled(p, "Most keys at once", fingers),
+            ],
+            if width >= 600.0 { 4 } else { 2 },
+        )
     }
 
     fn midi_selects(&self, p: &Palette, width: f32, cx: &mut Context<Self>) -> Div {
         let cfg = config::get().read().midi_player.clone();
-        let pitch = PITCHES.iter().find(|x| x.1 == cfg.pitch_offset).map_or("Middle", |x| x.0);
-        let pitches = PITCHES.iter().map(|x| x.0.to_string()).collect();
-        let pitch = self.dropdown(DropId::Pitch, DropdownOptions::default(), pitch.into(), pitches, p, cx, |_, i, _, _| {
-            config::get().update(|c| c.midi_player.pitch_offset = PITCHES[i].1)
-        });
-        let key = KEYS.get(cfg.transpose_offset as usize).copied().unwrap_or("C");
-        let keys = KEYS.iter().map(|k| k.to_string()).collect();
-        let key = self.dropdown(DropId::Key, DropdownOptions::default(), key.into(), keys, p, cx, |_, i, _, _| {
-            config::get().update(|c| c.midi_player.transpose_offset = i as i64)
-        });
+        let pitch = self.octave_select(DropId::Pitch, cfg.pitch_offset, p, cx, |c, v| c.midi_player.pitch_offset = v);
+        let key = self.key_select(DropId::Key, cfg.transpose_offset, p, cx, |c, v| c.midi_player.transpose_offset = v);
 
         const KEYBOARD: &str = "Keyboard";
         let (outputs, output) = {
@@ -485,6 +512,16 @@ impl RootView {
                 let fingers = self.labelled(&p, "Most keys at once", fingers);
                 div().flex().flex_col().gap(px(16.)).child(tiles).child(self.columns(vec![fingers], if width >= 600.0 { 3 } else { 2 }))
             }
+            Target::Guitar => {
+                let g = &cfg.guitar;
+                let tiles = vec![
+                    tile("gt-loop", "Repeat song", "Starts again at the end", g.loop_song, |c, v| c.guitar.loop_song = v),
+                    tile("gt-release", "Release on pause", "Lets go of all keys while paused", g.release_on_pause, |c, v| c.guitar.release_on_pause = v),
+                    tile("gt-mistakes", "Human mistakes", "Plays slightly off on purpose", g.random_fail.enabled, |c, v| c.guitar.random_fail.enabled = v),
+                ];
+                let tiles = self.option_tiles(&p, width, tiles, cx);
+                div().flex().flex_col().gap(px(16.)).child(tiles).child(self.guitar_selects(&p, width, cx))
+            }
         };
 
         let mut parts = Vec::new();
@@ -496,6 +533,11 @@ impl RootView {
         parts.push(self.hotkey_section(&p, section, cx));
         parts.extend(self.log_section(&p, 8, cx));
         let handle = self.player_scroll[target as usize].clone();
-        self.page(if target == Target::Midi { "midi-page" } else { "drums-page" }, &p, &handle, parts)
+        let id = match target {
+            Target::Midi => "midi-page",
+            Target::Drums => "drums-page",
+            Target::Guitar => "guitar-page",
+        };
+        self.page(id, &p, &handle, parts)
     }
 }

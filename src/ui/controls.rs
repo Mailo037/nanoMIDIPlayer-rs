@@ -8,6 +8,7 @@ use crate::core::{Core, Target};
 pub enum Control {
     MidiSpeed,
     DrumsSpeed,
+    GuitarSpeed,
     QwSustainCutoff,
     QwNoteLength,
     MidiNoteLength,
@@ -15,8 +16,12 @@ pub enum Control {
     MidiTransposeFail,
     MidiDecreaseSize,
     DrumsNoteLength,
+    GuitarNoteLength,
     DrumsSpeedFail,
+    GuitarSpeedFail,
+    GuitarTransposeFail,
     DrumsDecreaseSize,
+    GuitarDecreaseSize,
 }
 
 pub struct Spec {
@@ -38,6 +43,7 @@ impl Control {
         match self {
             // The slider covers the useful range; higher values can be typed.
             MidiSpeed => s(1.0, 200.0, 1.0, 500.0, 100.0, false, "midiSpeedController"),
+            GuitarSpeed => s(1.0, 200.0, 1.0, 500.0, 100.0, false, "guitarSpeedController"),
             DrumsSpeed => s(1.0, 200.0, 1.0, 500.0, 100.0, false, "drumsSpeedController"),
             QwSustainCutoff => s(0.0, 127.0, 0.0, 127.0, 63.0, false, "midiToQWERTYSustainCutoff"),
             QwNoteLength => s(0.0, 10.0, 0.1, 10.0, 0.1, true, "midiToQWERTYNoteLength"),
@@ -47,6 +53,10 @@ impl Control {
             MidiDecreaseSize => s(0.0, 100.0, 1.0, 100.0, 5.0, false, "midiDecreaseSize"),
             DrumsNoteLength => s(0.0, 10.0, 0.1, 10.0, 0.1, true, "drumsNoteLength"),
             DrumsSpeedFail => s(0.0, 100.0, 0.0, 100.0, 5.0, false, "drumsSpeedFail"),
+            GuitarNoteLength => s(0.0, 10.0, 0.1, 10.0, 0.1, true, "guitarNoteLength"),
+            GuitarSpeedFail => s(0.0, 100.0, 0.0, 100.0, 5.0, false, "guitarSpeedFail"),
+            GuitarTransposeFail => s(0.0, 100.0, 0.0, 100.0, 5.0, false, "guitarTransposeFail"),
+            GuitarDecreaseSize => s(0.0, 100.0, 1.0, 100.0, 5.0, false, "guitarDecreaseSize"),
             DrumsDecreaseSize => s(0.0, 100.0, 1.0, 100.0, 5.0, false, "drumsDecreaseSize"),
         }
     }
@@ -57,6 +67,7 @@ impl Control {
         match self {
             MidiSpeed => (core.piano.speed() * 100.0).round(),
             DrumsSpeed => (core.drums.speed() * 100.0).round(),
+            GuitarSpeed => (core.guitar.speed() * 100.0).round(),
             QwSustainCutoff => c.midi_to_qwerty.sustain_cutoff,
             QwNoteLength => c.midi_to_qwerty.custom_hold_length.note_length,
             MidiNoteLength => c.midi_player.custom_hold_length.note_length,
@@ -66,6 +77,10 @@ impl Control {
             DrumsNoteLength => c.drums.custom_hold_length.note_length,
             DrumsSpeedFail => c.drums.random_fail.speed,
             DrumsDecreaseSize => c.drums.decrease_size,
+            GuitarNoteLength => c.guitar.custom_hold_length.note_length,
+            GuitarSpeedFail => c.guitar.random_fail.speed,
+            GuitarTransposeFail => c.guitar.random_fail.transpose,
+            GuitarDecreaseSize => c.guitar.decrease_size,
         }
     }
 
@@ -75,6 +90,7 @@ impl Control {
         match self {
             MidiSpeed => core.set_speed(Target::Midi, v),
             DrumsSpeed => core.set_speed(Target::Drums, v),
+            GuitarSpeed => core.set_speed(Target::Guitar, v),
             QwSustainCutoff => set(|c, v| c.midi_to_qwerty.sustain_cutoff = v),
             QwNoteLength => set(|c, v| c.midi_to_qwerty.custom_hold_length.note_length = v),
             MidiNoteLength => set(|c, v| c.midi_player.custom_hold_length.note_length = v),
@@ -84,6 +100,10 @@ impl Control {
             DrumsNoteLength => set(|c, v| c.drums.custom_hold_length.note_length = v),
             DrumsSpeedFail => set(|c, v| c.drums.random_fail.speed = v),
             DrumsDecreaseSize => set(|c, v| c.drums.decrease_size = v),
+            GuitarNoteLength => set(|c, v| c.guitar.custom_hold_length.note_length = v),
+            GuitarSpeedFail => set(|c, v| c.guitar.random_fail.speed = v),
+            GuitarTransposeFail => set(|c, v| c.guitar.random_fail.transpose = v),
+            GuitarDecreaseSize => set(|c, v| c.guitar.decrease_size = v),
         }
         core.bump();
     }
@@ -98,7 +118,7 @@ impl Control {
 
     /// Shown after the value.
     pub fn unit(self) -> &'static str {
-        if matches!(self, Control::MidiSpeed | Control::DrumsSpeed) { "%" } else { "" }
+        if matches!(self, Control::MidiSpeed | Control::DrumsSpeed | Control::GuitarSpeed) { "%" } else { "" }
     }
 
     fn normalize(self, v: f64) -> f64 {

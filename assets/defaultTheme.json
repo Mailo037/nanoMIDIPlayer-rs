@@ -7,11 +7,11 @@
       "Linux": "DejaVu Sans Mono"
     },
     "Navigation": {
-      "BackColor": "#131414",
+      "BackColor": "#212323",
       "TextColor": "#f1f3f2",
-      "TabButtonColor": "#131414",
-      "TabButtonSelectedColor": "#262828",
-      "TabButtonHoverColor": "#303332",
+      "TabButtonColor": "#212323",
+      "TabButtonSelectedColor": "#343737",
+      "TabButtonHoverColor": "#2a2d2d",
       "WatermarkColor": "#a3a8a6",
       "CustomWatermarkColor": "#a3a8a6",
       "CustomThemeWatermarkLN1": "",

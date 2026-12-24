@@ -26,7 +26,9 @@ sudo apt install libasound2-dev libfontconfig1-dev libfreetype-dev libwayland-de
 | `src/player.rs`, `src/live.rs` | playback thread; live MIDI input |
 | `src/keys.rs`, `src/x11.rs`, `src/focus.rs` | key presses, global hotkeys and the window in front, per system |
 | `src/hub.rs`, `src/preview.rs`, `src/synth.rs` | MIDI Hub, previews and the built-in synth |
+| `src/simulate.rs` | turns notes into keys for piano, drums and guitar |
 | `src/config.rs`, `src/theme.rs`, `src/update.rs` | settings, theme files, self-update |
+| `src/install.rs` | installs and removes the app for the current user |
 | `src/ui/mod.rs` | window, title bar, sidebar, drawing loop |
 | `src/ui/palette.rs`, `src/ui/widgets.rs`, `src/ui/anim.rs` | design tokens, base components, transitions (see [DESIGN.md](DESIGN.md)) |
 | `src/ui/base.rs`, `src/ui/menu.rs`, `src/ui/dialog.rs` | page frame, option tiles, right-click menus, questions before deleting |
@@ -49,10 +51,19 @@ sudo apt install libasound2-dev libfontconfig1-dev libfreetype-dev libwayland-de
 
 What users have to set up on Linux and macOS is in the [README](README.md#good-to-know).
 
+## Installing
+There is no separate setup program: the app copies itself into the user's program folder (`src/install.rs`), so the self-update can replace it there without administrator rights. `--uninstall` removes it again, `--uninstall --quiet` without asking. macOS uses the app bundle as it is.
+
+## Guitar
+Songs play their General MIDI guitar tracks (programs 25 to 32), or everything except the drums if there are none. Notes outside the range move by octaves. The keys are in `config.json` under `guitarMacro` → `guitarMap`: `piano` (the virtual piano keys) and `strings` (one row per string: `zxcv…` low E, `asdf…` A, `qwer…` D, `123` G, Shift + `qwer…` B, Shift + `123…` high E). Capital letters and `!@#$%^&*()` mean Shift.
+
+## Testing without your own settings
+`NANOMIDI_DATA_DIR=<folder>` uses another folder than `Documents/nanoMIDIPlayer`.
+
 ## Themes
-Theme files keep the format of the original app. `assets/defaultTheme.json` holds the default colors; keys missing in a theme come from there. The old stock theme "Dark (Default)", which the server still sends, is recognized and gets today's colors (`theme::is_old_default`).
+Theme files keep the format of the original app. `assets/defaultTheme.json` holds the default colors; keys missing in a theme come from there. Older stock themes "Dark (Default)", which the server still sends, are recognized and get today's colors (`theme::is_old_default`).
 
 ## Releases
-Pushing a tag like `v1.4.0` starts `.github/workflows/release.yml`: it builds Windows, Linux and a universal macOS app and publishes them as a GitHub release. Set the same version in `Cargo.toml` first.
+Pushing a tag like `v1.4.0` starts `.github/workflows/release.yml`: it builds Windows, Linux and a universal macOS app and publishes them as a GitHub release. Set the same version in `Cargo.toml` first. Compiler warnings stop the release.
 
 The app looks for updates in this fork's releases. On Windows and Linux the new binary is downloaded next to the running one and swapped in (the old file stays as `<name>.old` until the next start); on macOS "Update" opens the release page. `NANOMIDI_PRETEND_VERSION=1.0.0` makes the app think it is older, to test this.

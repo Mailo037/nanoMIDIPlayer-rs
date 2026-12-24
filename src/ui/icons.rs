@@ -34,6 +34,7 @@ macro_rules! icons {
 icons! {
     Music => "music",
     Drum => "drum",
+    Guitar => "guitar",
     Keyboard => "keyboard",
     Search => "search",
     Settings => "settings",
@@ -64,6 +65,8 @@ icons! {
     Keycap => "keycap",
     Sliders => "sliders",
     Warning => "warning",
+    Palette => "palette",
+    Terminal => "terminal",
 }
 
 /// Serves the embedded icons to GPUI's SVG renderer.

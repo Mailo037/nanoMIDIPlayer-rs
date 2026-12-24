@@ -50,6 +50,13 @@ impl Backend {
     }
 }
 
+/// Tests only look at which keys are held; they must not type on the computer they run on.
+fn send(key: Key, down: bool, backend: Backend) {
+    if !cfg!(test) {
+        platform::send(key, down, backend);
+    }
+}
+
 /// Presses/releases keys and tracks which keys are held so they can be released later.
 pub struct KeySender {
     held: Mutex<HashSet<Key>>,
@@ -89,21 +96,28 @@ impl KeySender {
     }
 
     pub fn press(&self, key: Key, backend: Backend) {
-        platform::send(key, true, backend);
+        send(key, true, backend);
         self.held.lock().insert(key);
         self.log_key("press", key);
     }
 
     pub fn release(&self, key: Key, backend: Backend) {
-        platform::send(key, false, backend);
+        send(key, false, backend);
         self.held.lock().remove(&key);
         self.log_key("release", key);
+    }
+
+    #[cfg(test)]
+    pub fn held(&self) -> Vec<Key> {
+        let mut keys: Vec<Key> = self.held.lock().iter().copied().collect();
+        keys.sort_by_key(Key::name);
+        keys
     }
 
     pub fn release_all(&self, backend: Backend) {
         let keys: Vec<Key> = self.held.lock().drain().collect();
         for key in keys {
-            platform::send(key, false, backend);
+            send(key, false, backend);
             self.log_key("release", key);
         }
     }

@@ -6,18 +6,18 @@ use gpui::prelude::*;
 use gpui::{Context, Div, FontWeight, ScrollHandle, SharedString, Stateful, Window, div, px};
 
 use super::base::Setter;
-use super::icons::Icon;
+use super::icons::{Icon, icon};
 use super::palette::{Kind, Palette};
 use super::widgets::*;
 use super::{Control, DropId, DropdownOptions, RootView};
 use crate::config::{self, Config};
 use crate::core::{Tab, Target};
 use crate::update::{self, Status};
-use crate::{console, net, slots, theme};
+use crate::{console, install, net, slots, theme};
 
 const S: &str = "Settings";
 /// Width of the category list.
-const NAV_W: f32 = 132.0;
+const NAV_W: f32 = 152.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsSection {
@@ -31,14 +31,14 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: [(SettingsSection, &'static str); 7] = [
-        (SettingsSection::General, "General"),
-        (SettingsSection::Players, "Players"),
-        (SettingsSection::Hotkeys, "Hotkeys"),
-        (SettingsSection::Library, "Library"),
-        (SettingsSection::Theme, "Theme"),
-        (SettingsSection::Updates, "Updates"),
-        (SettingsSection::Advanced, "Advanced"),
+    const ALL: [(SettingsSection, &'static str, Icon); 7] = [
+        (SettingsSection::General, "General", Icon::Sliders),
+        (SettingsSection::Players, "Players", Icon::Music),
+        (SettingsSection::Hotkeys, "Hotkeys", Icon::Keycap),
+        (SettingsSection::Library, "Library", Icon::Folder),
+        (SettingsSection::Theme, "Theme", Icon::Palette),
+        (SettingsSection::Updates, "Updates", Icon::Download),
+        (SettingsSection::Advanced, "Advanced", Icon::Terminal),
     ];
 }
 
@@ -75,9 +75,10 @@ impl RootView {
     fn settings_nav(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         let has_update = matches!(update::state().status, Status::Available | Status::Installed);
         let mut nav = div().w(px(NAV_W)).flex_shrink_0().flex().flex_col().gap(px(4.));
-        for (section, label) in SettingsSection::ALL {
+        for (section, label, glyph) in SettingsSection::ALL {
             let selected = self.settings_section == section;
             let hover = if selected { p.s2 } else { p.s1 };
+            let color = if selected { p.t1 } else { p.t2 };
             nav = nav.child(
                 div()
                     .id(label)
@@ -86,11 +87,12 @@ impl RootView {
                     .rounded(px(R))
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap(px(10.))
                     .cursor_pointer()
                     .when(selected, |d| d.bg(p.s2))
                     .hover(move |s| s.bg(hover))
-                    .child(text(&self.theme, label, 13.0, if selected { p.t1 } else { p.t2 }).font_weight(FontWeight::SEMIBOLD))
+                    .child(icon(glyph, 16.0, color))
+                    .child(div().flex_1().child(text(&self.theme, label, 13.0, color).font_weight(FontWeight::SEMIBOLD)))
                     .when(section == SettingsSection::Updates && has_update, |d| d.child(dot(p.accent_soft)))
                     .on_click(cx.listener(move |this, _, _, cx| this.show_settings(section, cx))),
             );
@@ -122,59 +124,93 @@ impl RootView {
                 c.app_ui.console = v;
                 console::set_enabled(v);
             }));
-        vec![self.section(p, "Window", window), self.section(p, "Playback", playback)]
+        let mut parts = vec![self.section(p, "Window", window), self.section(p, "Playback", playback)];
+        if install::SUPPORTED {
+            parts.push(self.section(p, "App", self.card(p).child(self.install_row(p, cx))));
+        }
+        parts
+    }
+
+    /// Installs or removes the app.
+    fn install_row(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        if install::running_installed() {
+            let remove = self.action(p, "app-uninstall", Kind::Danger, None, "Uninstall", true, cx, |this, _, cx| this.ask_uninstall(cx));
+            return self.form_row(p, "Installed on this computer", "Your settings and songs stay when you uninstall it", remove);
+        }
+        let hint = if install::is_installed() {
+            "It is installed already. This replaces it with the version you are running now"
+        } else if cfg!(windows) {
+            "Adds it to the Start menu, the desktop and the list of installed apps"
+        } else {
+            "Adds it to the app menu"
+        };
+        let add = self.row_button(p, "app-install", "Install", true, cx, |this, cx| this.install_app(cx));
+        self.form_row(p, "Install on this computer", hint, add)
     }
 
     // ----------------------------------------------------------------- Players
 
-    /// Settings shared by the song and drum players.
+    /// Settings that every player has.
     fn player_settings(&mut self, target: Target, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let cfg = config::get().read().clone();
-        let midi = target == Target::Midi;
-        let (title, release, hold, fail, module) = if midi {
-            let m = &cfg.midi_player;
-            ("Play a song", m.release_on_pause, m.custom_hold_length.enabled, m.random_fail.enabled, m.input_module.clone())
-        } else {
-            let d = &cfg.drums;
-            ("Play drums", d.release_on_pause, d.custom_hold_length.enabled, d.random_fail.enabled, d.input_module.clone())
+        let (title, hold, module) = match target {
+            Target::Midi => ("Play a song", cfg.midi_player.custom_hold_length.enabled, cfg.midi_player.input_module.clone()),
+            Target::Drums => ("Play drums", cfg.drums.custom_hold_length.enabled, cfg.drums.input_module.clone()),
+            Target::Guitar => ("Play guitar", cfg.guitar.custom_hold_length.enabled, cfg.guitar.input_module.clone()),
         };
-        let loop_song = if midi { cfg.midi_player.loop_song } else { cfg.drums.loop_song };
-        let (note_len, speed_fail, step) = if midi {
-            (Control::MidiNoteLength, Control::MidiSpeedFail, Control::MidiDecreaseSize)
-        } else {
-            (Control::DrumsNoteLength, Control::DrumsSpeedFail, Control::DrumsDecreaseSize)
+        let (loop_song, release, fail) = (cfg.loop_song(target), cfg.release_on_pause(target), cfg.random_fail(target).enabled);
+        let (note_len, speed_fail, wrong_notes, step) = match target {
+            Target::Midi => (Control::MidiNoteLength, Control::MidiSpeedFail, Some(Control::MidiTransposeFail), Control::MidiDecreaseSize),
+            Target::Drums => (Control::DrumsNoteLength, Control::DrumsSpeedFail, None, Control::DrumsDecreaseSize),
+            Target::Guitar => (Control::GuitarNoteLength, Control::GuitarSpeedFail, Some(Control::GuitarTransposeFail), Control::GuitarDecreaseSize),
         };
-        let pick = |song: Setter, drums: Setter| if midi { song } else { drums };
-        let id = |song: &'static str, drums: &'static str| if midi { song } else { drums };
+        let pick = |song: Setter, drums: Setter, guitar: Setter| match target {
+            Target::Midi => song,
+            Target::Drums => drums,
+            Target::Guitar => guitar,
+        };
+        let id = |song: &'static str, drums: &'static str, guitar: &'static str| match target {
+            Target::Midi => song,
+            Target::Drums => drums,
+            Target::Guitar => guitar,
+        };
 
         let mut card = self
             .card(p)
             .child(self.switch_row(
                 p,
-                id("s-loop", "d-loop"),
+                id("s-loop", "d-loop", "g-loop"),
                 "Repeat song",
                 "Starts again at the end",
                 loop_song,
                 cx,
-                pick(|c, v| c.midi_player.loop_song = v, |c, v| c.drums.loop_song = v),
+                pick(|c, v| c.midi_player.loop_song = v, |c, v| c.drums.loop_song = v, |c, v| c.guitar.loop_song = v),
             ))
             .child(self.switch_row(
                 p,
-                id("s-release", "d-release"),
+                id("s-release", "d-release", "g-release"),
                 "Release on pause",
                 "Lets go of all keys while paused",
                 release,
                 cx,
-                pick(|c, v| c.midi_player.release_on_pause = v, |c, v| c.drums.release_on_pause = v),
+                pick(
+                    |c, v| c.midi_player.release_on_pause = v,
+                    |c, v| c.drums.release_on_pause = v,
+                    |c, v| c.guitar.release_on_pause = v,
+                ),
             ))
             .child(self.switch_row(
                 p,
-                id("s-hold", "d-hold"),
+                id("s-hold", "d-hold", "g-hold"),
                 "Fixed note length",
                 "Releases every key after a set time",
                 hold,
                 cx,
-                pick(|c, v| c.midi_player.custom_hold_length.enabled = v, |c, v| c.drums.custom_hold_length.enabled = v),
+                pick(
+                    |c, v| c.midi_player.custom_hold_length.enabled = v,
+                    |c, v| c.drums.custom_hold_length.enabled = v,
+                    |c, v| c.guitar.custom_hold_length.enabled = v,
+                ),
             ));
         if hold {
             let c = self.value_control(note_len, p, window, cx);
@@ -182,18 +218,22 @@ impl RootView {
         }
         card = card.child(self.switch_row(
             p,
-            id("s-fail", "d-fail"),
+            id("s-fail", "d-fail", "g-fail"),
             "Human mistakes",
             "Plays slightly off on purpose",
             fail,
             cx,
-            pick(|c, v| c.midi_player.random_fail.enabled = v, |c, v| c.drums.random_fail.enabled = v),
+            pick(
+                |c, v| c.midi_player.random_fail.enabled = v,
+                |c, v| c.drums.random_fail.enabled = v,
+                |c, v| c.guitar.random_fail.enabled = v,
+            ),
         ));
         if fail {
             let c = self.value_control(speed_fail, p, window, cx);
             card = card.child(self.form_row(p, "Timing mistakes in %", "", c));
-            if midi {
-                let c = self.value_control(Control::MidiTransposeFail, p, window, cx);
+            if let Some(control) = wrong_notes {
+                let c = self.value_control(control, p, window, cx);
                 card = card.child(self.form_row(p, "Wrong notes in %", "", c));
             }
         }
@@ -201,13 +241,12 @@ impl RootView {
         card = card.child(self.form_row(p, "Speed step in %", "What the Slower and Faster hotkeys change", c));
         // The two key-press methods only exist on Windows.
         if cfg!(windows) {
-            let module = self.module_select(
-                if midi { DropId::MidiModule } else { DropId::DrumsModule },
-                module,
-                p,
-                cx,
-                if midi { |c, m| c.midi_player.input_module = m } else { |c, m| c.drums.input_module = m },
-            );
+            let (id, set): (_, fn(&mut Config, String)) = match target {
+                Target::Midi => (DropId::MidiModule, |c, m| c.midi_player.input_module = m),
+                Target::Drums => (DropId::DrumsModule, |c, m| c.drums.input_module = m),
+                Target::Guitar => (DropId::GuitarModule, |c, m| c.guitar.input_module = m),
+            };
+            let module = self.module_select(id, module, p, cx, set);
             card = card.child(self.form_row(p, "Key press method", "Try \"keyboard\" if a game ignores the keys", module));
         }
         self.section(p, title, card)
@@ -263,9 +302,9 @@ impl RootView {
     fn library_settings(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<Div> {
         let ui = config::get().read().app_ui.clone();
         let kept = crate::hub::kept_download_count();
-        let (songs, drums) = {
+        let (songs, drums, guitar) = {
             let st = self.core.state.lock();
-            (st.midi.files.len(), st.drums.files.len())
+            (st.midi.files.len(), st.drums.files.len(), st.guitar.files.len())
         };
         let danger = |id: &'static str, label: &'static str, enabled: bool, f: fn(&mut Self, &mut Context<Self>)| {
             self.action(p, id, Kind::Danger, None, label, enabled, cx, move |this, _, cx| f(this, cx))
@@ -280,12 +319,14 @@ impl RootView {
                     let n = crate::hub::delete_kept_downloads();
                     console::toast(format!("{n} songs deleted"));
                     this.core.load_saved_files(Target::Midi);
+                    this.core.reload_downloads(Target::Midi);
                 },
                 cx,
             )
         });
         let clear_songs = danger("clear-midi", "Clear list", songs > 0, |this, cx| this.ask_clear_list(Target::Midi, cx));
         let clear_drums = danger("clear-drums", "Clear list", drums > 0, |this, cx| this.ask_clear_list(Target::Drums, cx));
+        let clear_guitar = danger("clear-guitar", "Clear list", guitar > 0, |this, cx| this.ask_clear_list(Target::Guitar, cx));
         let count = |n: usize| if n == 1 { "1 song".to_string() } else { format!("{n} songs") };
         let open = self.row_button(p, "open-midis", "Open folder", true, cx, |_, _| net::open_folder(&config::midis_dir()));
         let downloads = self
@@ -304,7 +345,8 @@ impl RootView {
         let lists = self
             .card(p)
             .child(self.form_row(p, "Play a song", &count(songs), clear_songs))
-            .child(self.form_row(p, "Play drums", &count(drums), clear_drums));
+            .child(self.form_row(p, "Play drums", &count(drums), clear_drums))
+            .child(self.form_row(p, "Play guitar", &count(guitar), clear_guitar));
         vec![self.section(p, "Downloads", downloads), self.section(p, "Song lists", lists)]
     }
 
@@ -478,15 +520,20 @@ impl RootView {
 
     pub fn settings_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = self.palette(S);
-        let parts: Vec<Div> = match self.settings_section {
+        let mut parts: Vec<Div> = match self.settings_section {
             SettingsSection::General => self.general_settings(&p, cx),
-            SettingsSection::Players => vec![self.player_settings(Target::Midi, &p, window, cx), self.player_settings(Target::Drums, &p, window, cx)],
+            SettingsSection::Players => Target::ALL.map(|target| self.player_settings(target, &p, window, cx)).into(),
             SettingsSection::Hotkeys => self.hotkey_settings(&p, cx),
             SettingsSection::Library => self.library_settings(&p, cx),
             SettingsSection::Theme => self.theme_settings(&p, cx),
             SettingsSection::Updates => self.update_settings(&p, cx),
             SettingsSection::Advanced => self.advanced_settings(&p, cx),
         };
+        if !matches!(self.settings_section, SettingsSection::Theme | SettingsSection::Updates) {
+            // These start with a heading: put it on one line with the first category.
+            let first = parts.remove(0);
+            parts.insert(0, first.pt(px(8.)));
+        }
         let (_, fade_in) = super::anim::track("settings", self.settings_section as i64, super::anim::FAST);
         let handle: ScrollHandle = self.settings_scroll.clone();
         div()

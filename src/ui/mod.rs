@@ -39,6 +39,7 @@ use crate::config::{self, HotkeySlot};
 use crate::console;
 use crate::core::{Core, Tab, Target};
 use crate::hub::Hub;
+use crate::install;
 use crate::live::PIANO;
 use crate::preview::Preview;
 use crate::theme::{self, Theme};
@@ -86,6 +87,12 @@ pub enum DropId {
     MidiOutput,
     MidiFingers,
     DrumsFingers,
+    GuitarFingers,
+    GuitarPitch,
+    GuitarKey,
+    GuitarLayout,
+    GuitarFile,
+    GuitarModule,
     MidiFile,
     Pitch,
     Key,
@@ -150,8 +157,8 @@ pub struct RootView {
     pub info: Arc<Mutex<Option<info_page::Doc>>>,
     pub info_version: Arc<AtomicU64>,
     pub info_scroll: ScrollHandle,
-    /// Play a song and Play drums (indexed by `Target`).
-    pub player_scroll: [ScrollHandle; 2],
+    /// The player pages (indexed by `Target`).
+    pub player_scroll: [ScrollHandle; 3],
     pub live_scroll: ScrollHandle,
     pub themes: Arc<Mutex<ThemeList>>,
     pub pending_theme: Arc<Mutex<Option<Theme>>>,
@@ -170,6 +177,8 @@ pub struct RootView {
     question: Option<dialog::Question>,
     question_open: bool,
     pub settings_section: SettingsSection,
+    /// This is a downloaded copy and the app is not installed yet.
+    offer_install: bool,
     last_signature: u64,
 }
 
@@ -217,7 +226,7 @@ impl RootView {
             info: Arc::new(Mutex::new(None)),
             info_version: Arc::new(AtomicU64::new(0)),
             info_scroll: ScrollHandle::new(),
-            player_scroll: [ScrollHandle::new(), ScrollHandle::new()],
+            player_scroll: Default::default(),
             live_scroll: ScrollHandle::new(),
             themes,
             pending_theme: Arc::new(Mutex::new(None)),
@@ -231,6 +240,7 @@ impl RootView {
             question: None,
             question_open: false,
             settings_section: SettingsSection::General,
+            offer_install: install::SUPPORTED && !install::is_installed(),
             last_signature: 0,
         };
         view.core.set_tab(Tab::Midi);
@@ -254,6 +264,7 @@ impl RootView {
         sig = sig.wrapping_mul(31).wrapping_add(PIANO.version());
         sig = sig.wrapping_mul(31).wrapping_add(playhead(&self.core.piano));
         sig = sig.wrapping_mul(31).wrapping_add(playhead(&self.core.drums));
+        sig = sig.wrapping_mul(31).wrapping_add(playhead(&self.core.guitar));
         sig = sig.wrapping_mul(31).wrapping_add(self.hub_version.load(Ordering::Acquire));
         sig = sig.wrapping_mul(31).wrapping_add(self.info_version.load(Ordering::Acquire));
         sig = sig.wrapping_mul(31).wrapping_add(config::get().generation());
@@ -648,6 +659,7 @@ impl RootView {
         match tab {
             Tab::Midi => player_dot(&self.core.piano),
             Tab::Drums => player_dot(&self.core.drums),
+            Tab::Guitar => player_dot(&self.core.guitar),
             Tab::ToQwerty => self.core.live.is_running().then_some(p.accent_soft),
             Tab::Settings => matches!(update::state().status, update::Status::Available | update::Status::Installed).then_some(p.accent_soft),
             _ => None,
@@ -725,6 +737,7 @@ impl RootView {
             .bg(p.bg)
             .child(tab_row("nav-midi", "Play a song", Icon::Music, Tab::Midi))
             .child(tab_row("nav-drums", "Play drums", Icon::Drum, Tab::Drums))
+            .child(tab_row("nav-guitar", "Play guitar", Icon::Guitar, Tab::Guitar))
             .child(tab_row("nav-qwerty", "Live keyboard", Icon::Keyboard, Tab::ToQwerty))
             .child(tab_row("nav-hub", "MIDI Hub", Icon::Search, Tab::Hub))
             .child(div().flex_1());
@@ -745,10 +758,16 @@ impl RootView {
         bar.child(self.nav_row("nav-collapse", label, glyph, false, None, open, &p, |this, cx| this.toggle_sidebar(cx), cx))
     }
 
-    /// Player colors on the theme's navigation background.
+    /// Colors of the frame around the page: title bar and sidebar.
     fn navigation_palette(&self) -> Palette {
         let c = |key: &str| self.color("Navigation", key);
-        Palette { bg: c("BackColor"), s1: c("TabButtonHoverColor"), s2: c("TabButtonSelectedColor"), t1: c("TextColor"), ..self.palette("MidiPlayer") }
+        let page = self.palette("MidiPlayer");
+        let bg = c("BackColor");
+        if bg == page.bg {
+            // The theme uses one color for everything: set the frame apart from the page.
+            return Palette { bg: page.s1, s1: page.s2, s2: page.s3, t1: c("TextColor"), ..page };
+        }
+        Palette { bg, s1: c("TabButtonHoverColor"), s2: c("TabButtonSelectedColor"), t1: c("TextColor"), ..page }
     }
 
     /// Bar above the page while an update is available, downloading or installed.
@@ -777,22 +796,75 @@ impl RootView {
             _ => return None,
         };
         let close = self.action(p, "upd-close", Kind::Ghost, Some(Icon::Close), "", true, cx, |_, _, _| update::dismiss());
-        Some(
-            div().pl(px(8.)).pr(px(12.)).pt(px(8.)).child(
-                div()
-                    .rounded(px(R))
-                    .bg(p.s1)
-                    .pl(px(16.))
-                    .pr(px(8.))
-                    .py(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div().flex_1().min_w_0().child(text(&self.theme, message, 13.0, p.t1).font_weight(FontWeight::SEMIBOLD)))
-                    .children(actions)
-                    .child(self.tip(close, "Not now")),
-            ),
+        Some(self.banner(p, message, actions, self.tip(close, "Not now")))
+    }
+
+    /// Offers to install a downloaded copy of the app, until it is installed or closed.
+    fn install_banner(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.offer_install || config::get().read().app_ui.install_offer_closed {
+            return None;
+        }
+        let install = self.action(p, "inst-now", Kind::Primary, None, "Install", true, cx, |this, _, cx| this.install_app(cx));
+        let close = self.action(p, "inst-close", Kind::Ghost, Some(Icon::Close), "", true, cx, |_, _, _| {
+            config::get().update(|c| c.app_ui.install_offer_closed = true);
+            console::toast("You can still install it under Settings > General");
+        });
+        let message = format!("Install nanoMIDIPlayer to open it from the {}", if cfg!(windows) { "Start menu" } else { "app menu" });
+        Some(self.banner(p, message, vec![install], self.tip(close, "Don't show again")))
+    }
+
+    /// Bar above the page.
+    fn banner(&self, p: &Palette, message: String, actions: Vec<Stateful<Div>>, close: Stateful<Div>) -> Div {
+        div().pl(px(8.)).pr(px(12.)).pt(px(8.)).child(
+            div()
+                .rounded(px(R))
+                .bg(p.s1)
+                .pl(px(16.))
+                .pr(px(8.))
+                .py(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().flex_1().min_w_0().child(text(&self.theme, message, 13.0, p.t1).font_weight(FontWeight::SEMIBOLD)))
+                .children(actions)
+                .child(close),
         )
+    }
+
+    /// Installs the app and goes on in the installed copy.
+    pub fn install_app(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = install::install() {
+            log::error!("install failed: {e}");
+            console::toast(format!("Couldn't install the app: {e}"));
+            return;
+        }
+        self.offer_install = false;
+        // Saves the settings before the installed copy reads them.
+        self.core.shutdown();
+        if install::launch() {
+            cx.quit();
+        } else {
+            console::toast("Installed. Open it from the menu of your system.");
+        }
+    }
+
+    pub fn ask_uninstall(&mut self, cx: &mut Context<Self>) {
+        self.ask(
+            "Uninstall nanoMIDIPlayer?",
+            "Your settings and songs in Documents/nanoMIDIPlayer stay.",
+            "Uninstall",
+            |this, cx| match install::uninstall() {
+                Ok(()) => {
+                    this.core.shutdown();
+                    cx.quit();
+                }
+                Err(e) => {
+                    log::error!("uninstall failed: {e}");
+                    console::toast(format!("Couldn't uninstall the app: {e}"));
+                }
+            },
+            cx,
+        );
     }
 
     /// Quits and starts the (updated) app again.
@@ -907,19 +979,21 @@ impl Render for RootView {
         let page = match self.tab {
             Tab::Midi => self.player_page(Target::Midi, window, cx),
             Tab::Drums => self.player_page(Target::Drums, window, cx),
+            Tab::Guitar => self.player_page(Target::Guitar, window, cx),
             Tab::Hub => self.hub_page(window, cx),
             Tab::ToQwerty => self.live_page(window, cx),
             Tab::Settings => self.settings_page(window, cx),
             Tab::Info => self.info_page(window, cx),
         };
         let p = self.palette(match self.tab {
-            Tab::Midi => "MidiPlayer",
+            // Themes have no colors of their own for the guitar.
+            Tab::Midi | Tab::Guitar => "MidiPlayer",
             Tab::Drums => "DrumsMacro",
             Tab::Hub => "MIDIHub",
             Tab::ToQwerty => "MidiToQWERTY",
             Tab::Settings | Tab::Info => "Settings",
         });
-        let banner = self.update_banner(&p, cx);
+        let banner = self.update_banner(&p, cx).or_else(|| self.install_banner(&p, cx));
         let toast = self.toast(&p);
         let menu = self.render_menu(cx);
         let question = self.render_question(cx);
@@ -936,7 +1010,7 @@ impl Render for RootView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            // Themes may color the sidebar differently: the page then sits in it with a round corner.
+            // The sidebar has another color: the page sits in it with a round corner.
             .rounded_tl(px(R))
             .bg(p.bg)
             .when_some(banner, |d, b| d.child(b))
@@ -952,7 +1026,7 @@ impl Render for RootView {
             .flex()
             .flex_col()
             .font_family(self.theme.ui_font.clone())
-            .bg(self.color("Navigation", "BackColor"))
+            .bg(self.navigation_palette().bg)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let key = &ev.keystroke;

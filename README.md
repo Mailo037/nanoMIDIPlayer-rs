@@ -6,9 +6,19 @@ This is an **unofficial fork** of [NotHammer043/nanoMIDIPlayer](https://github.c
 
 **Download:** see [Releases](https://github.com/Mailo037/nanoMIDIPlayer-rs/releases).
 
+## Install
+Open the downloaded file and click **Install** at the top, or later under Settings → General. You don't have to install it, the file also runs as it is.
+
+- **Windows**: adds the app to the Start menu, the desktop and the list of installed apps. No administrator rights needed. Uninstall it there or in Settings → General.
+- **Linux**: adds the app to the app menu. Uninstall it in Settings → General.
+- **macOS**: drag the app into your Applications folder.
+
+Your settings and songs stay when you uninstall the app.
+
 ## What it does
 - **Play a song**: turns a MIDI file into key presses, or sends it to a MIDI device. The song is shown as a picture; click or drag in it to jump. You can change speed, octave and key, hold the pedal, repeat, limit how many keys are pressed at once, and add small human mistakes.
 - **Play drums**: the same for the drum track of a song.
+- **Play guitar**: plays the guitar tracks of a song, or all its notes if it has none. Choose the keys your game uses: the same as the piano, or one row of keys per string.
 - **Live keyboard**: connect a MIDI keyboard and play your game with it.
 - **MIDI Hub**: search, listen to and download songs from nanomidi.net, and keep favorites.
 - **Hotkeys** that work while your game is in front: F1 to F5 for playing, Alt+1 to 9 to load your own songs.

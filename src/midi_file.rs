@@ -13,13 +13,15 @@ pub enum MidiEvent {
     NoteOn { channel: u8, note: u8, velocity: u8 },
     NoteOff { channel: u8, note: u8, velocity: u8 },
     Control { channel: u8, control: u8, value: u8 },
+    /// The channel switches to another instrument.
+    Program { channel: u8, program: u8 },
     /// Meta / sysex / other messages only contribute timing.
     Other,
 }
 
 impl MidiEvent {
     pub fn is_meta(&self) -> bool {
-        matches!(self, MidiEvent::Other)
+        matches!(self, MidiEvent::Other | MidiEvent::Program { .. })
     }
 }
 
@@ -91,6 +93,7 @@ pub fn parse(bytes: &[u8]) -> anyhow::Result<MidiSong> {
                         control: controller.as_int(),
                         value: value.as_int(),
                     },
+                    MidiMessage::ProgramChange { program } => MidiEvent::Program { channel, program: program.as_int() },
                     _ => MidiEvent::Other,
                 }
             }
@@ -116,6 +119,46 @@ pub struct NoteSpan {
 
 /// General MIDI drums are on channel 10 (counted from 0 here).
 const DRUM_CHANNEL: u8 = 9;
+
+/// General MIDI guitars, from nylon to harmonics (counted from 0).
+const GUITAR_PROGRAMS: std::ops::RangeInclusive<u8> = 24..=31;
+
+/// The part of a song for the guitar, with the same timing, and whether the song has guitar
+/// tracks. Without any, the guitar plays every note except the drums.
+pub fn guitar_part(song: &MidiSong) -> (MidiSong, bool) {
+    let pick = |all: bool| {
+        let mut guitar = [all; 16];
+        // Notes to end, also when the channel has switched to another instrument by then.
+        let mut open = std::collections::HashSet::new();
+        let mut found = false;
+        let events = song
+            .events
+            .iter()
+            .map(|ev| {
+                let keep = match ev.event {
+                    MidiEvent::Program { channel, program } => {
+                        guitar[channel as usize & 15] = all || GUITAR_PROGRAMS.contains(&program);
+                        false
+                    }
+                    MidiEvent::NoteOn { channel, note, velocity } if velocity > 0 => {
+                        let keep = channel != DRUM_CHANNEL && guitar[channel as usize & 15];
+                        if keep {
+                            open.insert((channel, note));
+                        }
+                        found |= keep;
+                        keep
+                    }
+                    MidiEvent::NoteOn { channel, note, .. } | MidiEvent::NoteOff { channel, note, .. } => open.remove(&(channel, note)),
+                    _ => false,
+                };
+                TimedEvent { delta: ev.delta, event: if keep { ev.event } else { MidiEvent::Other } }
+            })
+            .collect();
+        (MidiSong { events, length: song.length }, found)
+    };
+    let (part, found) = pick(false);
+    if found { (part, true) } else { (pick(true).0, false) }
+}
 
 /// Every note of the song, either the melodic ones or the drums.
 pub fn note_spans(song: &MidiSong, drums: bool) -> Vec<NoteSpan> {
@@ -172,5 +215,36 @@ mod tests {
         let song = MidiSong { events: vec![on(0.0, 0, 60, 90), on(1.0, 9, 36, 90), on(1.0, 0, 60, 0), on(2.0, 9, 36, 0)], length: 4.0 };
         assert_eq!(note_spans(&song, false), vec![NoteSpan { start: 0.0, end: 0.5, note: 60 }]);
         assert_eq!(note_spans(&song, true), vec![NoteSpan { start: 0.25, end: 1.0, note: 36 }]);
+    }
+
+    #[test]
+    fn finds_the_guitar_part() {
+        let ev = |delta, event| TimedEvent { delta, event };
+        let on = |channel, note| MidiEvent::NoteOn { channel, note, velocity: 90 };
+        let off = |channel, note| MidiEvent::NoteOff { channel, note, velocity: 0 };
+        let song = |program| MidiSong {
+            events: vec![
+                ev(0.0, MidiEvent::Program { channel: 1, program }),
+                ev(0.0, on(0, 60)),
+                ev(0.0, on(1, 45)),
+                ev(0.0, on(9, 36)),
+                // The note still ends after the channel became a piano.
+                ev(1.0, MidiEvent::Program { channel: 1, program: 0 }),
+                ev(1.0, off(1, 45)),
+                ev(1.0, on(1, 50)),
+                ev(1.0, off(0, 60)),
+            ],
+            length: 4.0,
+        };
+        let notes = |s: &MidiSong| s.events.iter().filter(|e| !e.event.is_meta()).map(|e| e.event).collect::<Vec<_>>();
+
+        let (part, has_guitar) = guitar_part(&song(27));
+        assert!(has_guitar);
+        assert_eq!(notes(&part), vec![on(1, 45), off(1, 45)]);
+        assert_eq!(part.events.iter().map(|e| e.delta).sum::<f64>(), 4.0);
+
+        let (part, has_guitar) = guitar_part(&song(0));
+        assert!(!has_guitar);
+        assert_eq!(notes(&part), vec![on(0, 60), on(1, 45), off(1, 45), on(1, 50), off(0, 60)]);
     }
 }

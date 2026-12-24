@@ -17,13 +17,15 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # No release with compiler warnings.
+  RUSTFLAGS: -D warnings
   TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
 jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -44,7 +46,7 @@ jobs:
           Copy-Item target/dist/nanoMIDIPlayer.exe "dist-out/nanoMIDIPlayer-$env:TAG-windows-x64.exe"
           Compress-Archive -Path target/dist/nanoMIDIPlayer.exe, README.md, LICENSE, assets/fonts/Figtree-OFL.txt -DestinationPath "dist-out/nanoMIDIPlayer-$env:TAG-windows-x64.zip"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows
           path: dist-out/*
@@ -53,7 +55,7 @@ jobs:
     # The oldest supported runner, so the binary also starts on older distributions.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install system libraries
         run: |
@@ -81,7 +83,7 @@ jobs:
           cp target/dist/nanoMIDIPlayer "dist-out/nanoMIDIPlayer-$TAG-linux-x64"
           tar -czf "dist-out/nanoMIDIPlayer-$TAG-linux-x64.tar.gz" -C target/dist nanoMIDIPlayer -C "$GITHUB_WORKSPACE" README.md LICENSE assets/fonts/Figtree-OFL.txt
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux
           path: dist-out/*
@@ -89,7 +91,7 @@ jobs:
   build-macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -149,7 +151,7 @@ jobs:
           codesign --force --deep --sign - "$APP"
           ditto -c -k --keepParent "$APP" "dist-out/nanoMIDIPlayer-$TAG-macos-universal.zip"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos
           path: dist-out/*
@@ -158,13 +160,13 @@ jobs:
     needs: [build-windows, build-linux, build-macos]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist-out
           merge-multiple: true
 
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.TAG }}
           name: nanoMIDIPlayer ${{ env.TAG }}

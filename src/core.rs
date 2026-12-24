@@ -18,6 +18,7 @@ use crate::player::{Mode, Player};
 pub enum Tab {
     Midi,
     Drums,
+    Guitar,
     Hub,
     ToQwerty,
     Settings,
@@ -28,6 +29,25 @@ pub enum Tab {
 pub enum Target {
     Midi,
     Drums,
+    Guitar,
+}
+
+impl Target {
+    pub const ALL: [Target; 3] = [Target::Midi, Target::Drums, Target::Guitar];
+
+    /// The page of this player.
+    pub fn tab(self) -> Tab {
+        match self {
+            Target::Midi => Tab::Midi,
+            Target::Drums => Tab::Drums,
+            Target::Guitar => Tab::Guitar,
+        }
+    }
+
+    /// Drum files are kept apart; the other players also list the downloads.
+    fn lists_downloads(self) -> bool {
+        self != Target::Drums
+    }
 }
 
 #[derive(Default, Clone)]
@@ -37,6 +57,8 @@ pub struct FileList {
     pub length: f64,
     /// Notes of the current song, for its picture in the player.
     pub notes: Arc<Vec<NoteSpan>>,
+    /// The song has a track for this player's instrument (always true for "Play a song").
+    pub has_track: bool,
 }
 
 #[derive(Default)]
@@ -44,6 +66,7 @@ pub struct CoreState {
     pub tab: Option<Tab>,
     pub midi: FileList,
     pub drums: FileList,
+    pub guitar: FileList,
     pub outputs: Vec<String>,
     pub output: Option<String>,
     pub inputs: Vec<String>,
@@ -54,11 +77,12 @@ pub struct CoreState {
 pub struct Core {
     pub piano: Arc<Player>,
     pub drums: Arc<Player>,
+    pub guitar: Arc<Player>,
     pub live: Arc<LiveInput>,
     pub state: Mutex<CoreState>,
     /// Set while a player is paused because the game window lost focus
     /// (index: `Target as usize`), see `focus.rs`.
-    pub auto_paused: [std::sync::atomic::AtomicBool; 2],
+    pub auto_paused: [std::sync::atomic::AtomicBool; 3],
     version: AtomicU64,
 }
 
@@ -75,15 +99,17 @@ fn alert(title: &'static str, message: String) {
 impl Core {
     pub fn new() -> Arc<Self> {
         let core = Arc::new(Self {
-            piano: Player::new(false, 1),
-            drums: Player::new(true, 2),
+            piano: Player::new(Target::Midi, 1),
+            drums: Player::new(Target::Drums, 2),
+            guitar: Player::new(Target::Guitar, 4),
             live: LiveInput::new(3),
             state: Mutex::new(CoreState::default()),
             auto_paused: Default::default(),
             version: AtomicU64::new(0),
         });
-        core.load_saved_files(Target::Midi);
-        core.load_saved_files(Target::Drums);
+        for target in Target::ALL {
+            core.load_saved_files(target);
+        }
         core
     }
 
@@ -91,6 +117,7 @@ impl Core {
         self.version.load(Ordering::Acquire)
             + self.piano.version()
             + self.drums.version()
+            + self.guitar.version()
             + self.live.version()
     }
 
@@ -98,10 +125,11 @@ impl Core {
         self.version.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn player(&self, target: Target) -> &Arc<Player> {
+    pub fn player(&self, target: Target) -> &Arc<Player> {
         match target {
             Target::Midi => &self.piano,
             Target::Drums => &self.drums,
+            Target::Guitar => &self.guitar,
         }
     }
 
@@ -111,23 +139,32 @@ impl Core {
         match target {
             Target::Midi => &mut state.midi,
             Target::Drums => &mut state.drums,
+            Target::Guitar => &mut state.guitar,
         }
     }
 
-    /// Length and notes of a song file.
-    fn read_song(target: Target, path: &str) -> (f64, Arc<Vec<NoteSpan>>) {
-        midi_file::load(path)
-            .map(|s| (s.length, Arc::new(midi_file::note_spans(&s, target == Target::Drums))))
-            .unwrap_or_default()
+    /// Length and notes of a song file, and whether it has a track for the instrument.
+    fn read_song(target: Target, path: &str) -> (f64, Arc<Vec<NoteSpan>>, bool) {
+        let Ok(song) = midi_file::load(path) else { return Default::default() };
+        let (notes, has_track) = match target {
+            Target::Midi => (midi_file::note_spans(&song, false), true),
+            Target::Drums => {
+                let notes = midi_file::note_spans(&song, true);
+                let has_track = !notes.is_empty();
+                (notes, has_track)
+            }
+            Target::Guitar => {
+                let (part, has_track) = midi_file::guitar_part(&song);
+                (midi_file::note_spans(&part, false), has_track)
+            }
+        };
+        (song.length, Arc::new(notes), has_track)
     }
 
-    /// Restores the dropdown list from config (+ downloaded MIDIs for the piano player).
+    /// Restores the dropdown list from config (+ downloaded MIDIs, except for the drums).
     pub fn load_saved_files(&self, target: Target) {
         let (list, current) = config::get().update(|c| {
-            let (list, current) = match target {
-                Target::Midi => (&mut c.midi_player.midi_list, &mut c.midi_player.current_file),
-                Target::Drums => (&mut c.drums.midi_list, &mut c.drums.current_file),
-            };
+            let (list, current) = c.songs_mut(target);
             list.retain(|f| Path::new(f).exists());
             if !current.is_empty() && !Path::new(current.as_str()).exists() {
                 current.clear();
@@ -141,7 +178,7 @@ impl Core {
         });
 
         let mut entries: Vec<String> = Vec::new();
-        if target == Target::Midi {
+        if target.lists_downloads() {
             if let Ok(rd) = std::fs::read_dir(crate::hub::recent_dir()) {
                 let mut recent: Vec<(std::time::SystemTime, String)> = rd
                     .filter_map(|e| e.ok())
@@ -173,16 +210,20 @@ impl Core {
                 entries.push(p.clone());
             }
         }
-        let current = (!current.is_empty()).then_some(current);
+        let mut current = (!current.is_empty()).then_some(current);
+        if target == Target::Guitar && current.is_none() {
+            // Downloads open in "Play a song"; the guitar offers the newest one.
+            current = entries.first().cloned();
+        }
         if let Some(c) = &current {
             if !entries.contains(c) {
                 entries.push(c.clone());
             }
         }
-        let (length, notes) = current.as_deref().map(|c| Self::read_song(target, c)).unwrap_or_default();
+        let (length, notes, has_track) = current.as_deref().map(|c| Self::read_song(target, c)).unwrap_or_default();
         {
             let mut state = self.state.lock();
-            *Self::files(&mut state, target) = FileList { files: entries, current, length, notes };
+            *Self::files(&mut state, target) = FileList { files: entries, current, length, notes, has_track };
         }
         self.bump();
     }
@@ -191,10 +232,7 @@ impl Core {
     pub fn use_file(&self, target: Target, path: &Path) {
         let path = path.to_string_lossy().into_owned();
         config::get().update(|c| {
-            let (list, current) = match target {
-                Target::Midi => (&mut c.midi_player.midi_list, &mut c.midi_player.current_file),
-                Target::Drums => (&mut c.drums.midi_list, &mut c.drums.current_file),
-            };
+            let (list, current) = c.songs_mut(target);
             let in_recent = Path::new(&path).starts_with(crate::hub::recent_dir());
             if !in_recent && !list.contains(&path) {
                 list.push(path.clone());
@@ -203,21 +241,29 @@ impl Core {
         });
         // Reload so songs pruned from the recent cache disappear from the dropdown.
         self.load_saved_files(target);
+        self.reload_downloads(target);
+    }
+
+    /// Downloads were added or deleted: updates the other lists that show them.
+    pub fn reload_downloads(&self, done: Target) {
+        for target in Target::ALL {
+            if target != done && target.lists_downloads() {
+                self.load_saved_files(target);
+            }
+        }
     }
 
     /// Switches to another entry of the dropdown.
     pub fn switch_file(&self, target: Target, path: String) {
-        let (length, notes) = Self::read_song(target, &path);
-        config::get().update(|c| match target {
-            Target::Midi => c.midi_player.current_file = path.clone(),
-            Target::Drums => c.drums.current_file = path.clone(),
-        });
+        let (length, notes, has_track) = Self::read_song(target, &path);
+        config::get().update(|c| *c.songs_mut(target).1 = path.clone());
         {
             let mut state = self.state.lock();
             let files = Self::files(&mut state, target);
             files.current = Some(path);
             files.length = length;
             files.notes = notes;
+            files.has_track = has_track;
         }
         self.bump();
     }
@@ -257,16 +303,14 @@ impl Core {
             let _ = std::fs::remove_file(path);
         }
         config::get().update(|c| {
-            let (list, current) = match target {
-                Target::Midi => (&mut c.midi_player.midi_list, &mut c.midi_player.current_file),
-                Target::Drums => (&mut c.drums.midi_list, &mut c.drums.current_file),
-            };
+            let (list, current) = c.songs_mut(target);
             list.retain(|f| f != path);
             if current == path {
                 current.clear();
             }
         });
         self.load_saved_files(target);
+        self.reload_downloads(target);
         console::insert(format!("Removed {}", Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
     }
 
@@ -274,6 +318,7 @@ impl Core {
         match target {
             Target::Midi => &state.midi,
             Target::Drums => &state.drums,
+            Target::Guitar => &state.guitar,
         }
     }
 
@@ -282,15 +327,10 @@ impl Core {
     }
 
     pub fn clear_list(&self, target: Target) {
-        config::get().update(|c| match target {
-            Target::Midi => {
-                c.midi_player.midi_list.clear();
-                c.midi_player.current_file.clear();
-            }
-            Target::Drums => {
-                c.drums.midi_list.clear();
-                c.drums.current_file.clear();
-            }
+        config::get().update(|c| {
+            let (list, current) = c.songs_mut(target);
+            list.clear();
+            current.clear();
         });
         {
             let mut state = self.state.lock();
@@ -367,11 +407,7 @@ impl Core {
         }
         let (current, output) = {
             let state = self.state.lock();
-            let files = match target {
-                Target::Midi => &state.midi,
-                Target::Drums => &state.drums,
-            };
-            (files.current.clone(), state.output.clone())
+            (Self::files_ref(&state, target).current.clone(), state.output.clone())
         };
         let Some(path) = current.filter(|p| Path::new(p).exists()) else {
             console::insert("MIDI File does not exist.");
@@ -379,6 +415,7 @@ impl Core {
         };
         let mode = match target {
             Target::Drums => Mode::Drums,
+            Target::Guitar => Mode::Guitar,
             Target::Midi if config::get().read().midi_player.use_midi_output => Mode::MidiOut,
             Target::Midi => Mode::Qwerty,
         };
@@ -423,13 +460,7 @@ impl Core {
 
     /// `faster = false` is the "Slow Down" hotkey (config key `speedup`).
     pub fn step_speed(&self, target: Target, faster: bool) {
-        let size = {
-            let cfg = config::get().read();
-            match target {
-                Target::Midi => cfg.midi_player.decrease_size,
-                Target::Drums => cfg.drums.decrease_size,
-            }
-        } / 100.0;
+        let size = config::get().read().speed_step(target) / 100.0;
         self.player(target).change_speed(if faster { size } else { -size });
     }
 
@@ -507,6 +538,7 @@ impl Core {
         let target = match tab {
             Some(Tab::Midi) => Target::Midi,
             Some(Tab::Drums) => Target::Drums,
+            Some(Tab::Guitar) => Target::Guitar,
             _ => return,
         };
         let slot = {
@@ -528,8 +560,9 @@ impl Core {
     }
 
     pub fn shutdown(&self) {
-        self.piano.stop();
-        self.drums.stop();
+        for target in Target::ALL {
+            self.player(target).stop();
+        }
         self.live.stop();
         config::get().flush();
     }
