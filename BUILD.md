@@ -18,6 +18,9 @@ sudo apt install libasound2-dev libfontconfig1-dev libfreetype-dev libwayland-de
 | `release` | normal work, incremental and fast after the first build |
 | `dist` | the final binary: smaller and faster, slow to build |
 
+## Checks on GitHub
+`.github/workflows/check.yml` compiles the app and runs the unit tests on Windows on every push to `main`. Started by hand (`gh workflow run check.yml`) it builds a Windows `.exe` to try out, kept for 7 days as `nanoMIDIPlayer-test`.
+
 ## Structure
 | File | Content |
 |---|---|

@@ -1,0 +1,66 @@
+name: Check
+
+# Every push to main: compiles the app and runs the unit tests on Windows.
+# Started by hand: builds a Windows .exe to try out. It never publishes a release.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push replaces a check that is still running.
+concurrency:
+  group: check-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Same rule as for releases: no compiler warnings.
+  RUSTFLAGS: -D warnings
+
+jobs:
+  test:
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check
+
+      - name: Compile and run the unit tests
+        run: cargo test --locked
+
+  test-exe:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-exe
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nanoMIDIPlayer-test
+          path: target/release/nanoMIDIPlayer.exe
+          retention-days: 7
